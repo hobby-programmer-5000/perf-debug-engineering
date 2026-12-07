@@ -1,0 +1,5 @@
+__pycache__/
+*.py[cod]
+t2_graphics_3d_gpu/frames/
+results_*.json
+*.tmp

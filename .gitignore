@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+perf-debug-bench/t2_graphics_3d_gpu/frames/
+perf-debug-bench/results_*.json
+results_*.json
+*.tmp
+.DS_Store
+Thumbs.db
