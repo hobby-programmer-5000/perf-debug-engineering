@@ -1,5 +1,10 @@
 # `perf-debug-engineering`
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+[![Agent Skill](https://img.shields.io/badge/Agent_Skill-Standalone_%26_Model--Agnostic-10b981)](./skills/perf-debug-engineering/SKILL.md)
+[![Co-authored with Antigravity](https://img.shields.io/badge/Co--authored_with-Google_Antigravity_%2F_Gemini-4285F4?logo=googlegemini&logoColor=white)](#contributors--role-division)
+[![Benchmark](https://img.shields.io/badge/perf--debug--bench-6_Domains_%7C_28_Checks-6366f1)](./perf-debug-bench/README.md)
+
 A standalone, model-agnostic **Agent Skill** for systematic root-cause debugging and high-performance, high-fidelity engineering across 6 technical domains—bundled with zero-dependency Python diagnostic probes and a reproducible 6-domain A/B evaluation benchmark (`perf-debug-bench`).
 
 ## Why This Exists
@@ -142,8 +147,8 @@ This project was built through structured human–AI collaboration with explicit
 
 | Contributor | Role & Responsibilities |
 | :--- | :--- |
-| **[@hobby-programmer-5000](https://github.com/hobby-programmer-5000)** | Project architect & maintainer — defined domain scope, standalone/model-agnostic architecture, zero-PII standards, and A/B stress-test protocol; executed all cross-session isolated Arm A / Arm B / Clean-Room evaluations; reviewed empirical defects, approved probe/grader fixes, and owns final sign-off and publication. |
-| **Antigravity (AI Engineering Assistant)** | Research & implementation partner — synthesized primary engineering literature across all 6 domains; authored `SKILL.md`, the 6 domain reference packs, zero-dependency Python probes (`bench_guard.py`, `leak_pattern_scan.py`, `visual_quality_probe.py`), and `perf-debug-bench`; debugged probe/grader edge cases discovered during user-run A/B trials. |
+| <img src="https://avatars.githubusercontent.com/u/350819703?v=4&s=24" width="20" height="20" valign="middle" /> **[@hobby-programmer-5000](https://github.com/hobby-programmer-5000)** | Project architect & maintainer — defined domain scope, standalone/model-agnostic architecture, zero-PII standards, and A/B stress-test protocol; executed all cross-session isolated Arm A / Arm B / Clean-Room evaluations; reviewed empirical defects, approved probe/grader fixes, and owns final sign-off and publication. |
+| <img src="https://avatars.githubusercontent.com/in/956858?v=4&s=24" width="20" height="20" valign="middle" /> **Antigravity (Google Gemini)** | Research & implementation partner — synthesized primary engineering literature across all 6 domains; authored `SKILL.md`, the 6 domain reference packs, zero-dependency Python probes (`bench_guard.py`, `leak_pattern_scan.py`, `visual_quality_probe.py`), and `perf-debug-bench`; debugged probe/grader edge cases discovered during user-run A/B trials. |
 
 ---
 
