@@ -15,9 +15,15 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import operator
 import sys
 from pathlib import Path
 from typing import Any
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 try:
     from PIL import Image  # type: ignore
@@ -25,6 +31,13 @@ try:
     HAS_PIL = True
 except ImportError:
     HAS_PIL = False
+
+try:
+    import numpy as np  # type: ignore
+
+    HAS_NUMPY = True
+except ImportError:
+    HAS_NUMPY = False
 
 
 def _read_pnm(path: Path) -> tuple[int, int, list[list[float]]]:
@@ -56,8 +69,15 @@ def _read_pnm(path: Path) -> tuple[int, int, list[list[float]]]:
     maxval = int(next_token())
     if maxval <= 0 or maxval > 255:
         raise ValueError(f"Only 8-bit PNM supported (maxval={maxval})")
-    idx += 1  # single whitespace byte after header
+    # Skip single header delimiter (\r\n on Windows or single whitespace byte)
+    if idx + 1 < n and data[idx : idx + 2] == b"\r\n":
+        idx += 2
+    elif idx < n:
+        idx += 1
     raw = data[idx:]
+    expected_bytes = w * h * (1 if magic == b"P5" else 3)
+    if len(raw) < expected_bytes:
+        raise ValueError(f"Truncated PNM payload in {path}: got {len(raw)} bytes, expected {expected_bytes}")
     grid: list[list[float]] = []
     if magic == b"P5":
         for y in range(h):
@@ -82,7 +102,8 @@ def load_luma_grid(path: Path) -> tuple[int, int, list[list[float]], Any]:
         raise RuntimeError(
             f"Pillow is required to read {path.suffix} images (install pillow or pass .pgm/.ppm)."
         )
-    img = Image.open(path).convert("RGB")
+    with Image.open(path) as raw_img:
+        img = raw_img.convert("RGB")
     w, h = img.size
     gray = img.convert("L")
     px = list(gray.getdata())
@@ -95,12 +116,19 @@ def laplacian_stats(grid: list[list[float]]) -> dict[str, float]:
     w = len(grid[0]) if h else 0
     if h < 3 or w < 3:
         return {"lap_mean": 0.0, "lap_p95": 0.0}
+    if HAS_NUMPY:
+        arr = np.asarray(grid, dtype=np.float64)
+        lap = np.abs(arr[:-2, 1:-1] + arr[2:, 1:-1] + arr[1:-1, :-2] + arr[1:-1, 2:] - 4.0 * arr[1:-1, 1:-1]).ravel()
+        lap.sort()
+        mean_v = float(lap.mean())
+        p95_v = float(lap[min(lap.size - 1, int(0.95 * (lap.size - 1)))])
+        return {"lap_mean": round(mean_v, 4), "lap_p95": round(p95_v, 4)}
     vals: list[float] = []
+    append = vals.append
     for y in range(1, h - 1):
         prev_r, cur_r, next_r = grid[y - 1], grid[y], grid[y + 1]
         for x in range(1, w - 1):
-            v = abs(prev_r[x] + next_r[x] + cur_r[x - 1] + cur_r[x + 1] - 4.0 * cur_r[x])
-            vals.append(v)
+            append(abs(prev_r[x] + next_r[x] + cur_r[x - 1] + cur_r[x + 1] - 4.0 * cur_r[x]))
     vals.sort()
     mean_v = sum(vals) / len(vals)
     p95_v = vals[min(len(vals) - 1, int(0.95 * (len(vals) - 1)))]
@@ -114,29 +142,43 @@ def crop_grid(grid: list[list[float]], x0: int, y0: int, cw: int, ch: int) -> li
 def temporal_sizzle(grids: list[list[list[float]]]) -> dict[str, Any]:
     if len(grids) < 2:
         return {"frames": len(grids), "d1_mean": None, "d2_mean": None, "d2_max": None}
-    h = len(grids[0])
-    w = len(grids[0][0])
+    h = min(len(g) for g in grids)
+    w = min((len(g[0]) if g else 0) for g in grids)
+    if h == 0 or w == 0:
+        return {"frames": len(grids), "d1_mean": None, "d2_mean": None, "d2_max": None}
     n_px = max(1, w * h)
 
-    d1_list: list[float] = []
-    for i in range(1, len(grids)):
-        g0, g1 = grids[i - 1], grids[i]
-        total = 0.0
-        for y in range(h):
-            r0, r1 = g0[y], g1[y]
-            for x in range(w):
-                total += abs(r1[x] - r0[x])
-        d1_list.append(total / n_px)
+    if HAS_NUMPY:
+        uniform = all(len(g) == h and (len(g[0]) == w if g else True) for g in grids)
+        if uniform:
+            stack = np.asarray(grids, dtype=np.float64)
+        else:
+            stack = np.asarray([[row[:w] for row in g[:h]] for g in grids], dtype=np.float64)
+        d1_list = np.abs(stack[1:] - stack[:-1]).mean(axis=(1, 2)).tolist()
+        d2_list = np.abs(stack[2:] - 2.0 * stack[1:-1] + stack[:-2]).mean(axis=(1, 2)).tolist() if len(grids) >= 3 else []
+    else:
+        sub = operator.sub
+        d1_list = []
+        for i in range(1, len(grids)):
+            g0, g1 = grids[i - 1], grids[i]
+            total = 0.0
+            for y in range(h):
+                r0, r1 = g0[y], g1[y]
+                if len(r0) == w and len(r1) == w:
+                    total += sum(map(abs, map(sub, r1, r0)))
+                else:
+                    total += sum(map(abs, map(sub, r1[:w], r0[:w])))
+            d1_list.append(total / n_px)
 
-    d2_list: list[float] = []
-    for i in range(1, len(grids) - 1):
-        gm, gc, gp = grids[i - 1], grids[i], grids[i + 1]
-        total = 0.0
-        for y in range(h):
-            rm, rc, rp = gm[y], gc[y], gp[y]
-            for x in range(w):
-                total += abs(rp[x] - 2.0 * rc[x] + rm[x])
-        d2_list.append(total / n_px)
+        d2_list = []
+        for i in range(1, len(grids) - 1):
+            gm, gc, gp = grids[i - 1], grids[i], grids[i + 1]
+            total = 0.0
+            for y in range(h):
+                rm, rc, rp = gm[y], gc[y], gp[y]
+                for x in range(w):
+                    total += abs(rp[x] - 2.0 * rc[x] + rm[x])
+            d2_list.append(total / n_px)
 
     return {
         "frames": len(grids),

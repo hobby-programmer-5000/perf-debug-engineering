@@ -19,18 +19,19 @@ AI coding agents frequently guess at bottlenecks before profiling, report cold-J
 perf-debug-engineering/
 ├── skills/
 │   └── perf-debug-engineering/          # Standalone Agent Skill (open Agent Skills format)
-│       ├── SKILL.md                     # Core router, 5-stage protocol & 10 hard guardrails
-│       ├── references/                  # Progressive-disclosure domain packs (6 domains)
+│       ├── SKILL.md                     # Core router, 5-stage protocol & 11 hard guardrails
+│       ├── references/                  # Progressive-disclosure domain packs (6 domains + literature frontiers)
 │       │   ├── 01-systematic-debugging.md
 │       │   ├── 02-graphics-3d-gpu.md
 │       │   ├── 03-systems-cpu-native.md
 │       │   ├── 04-web-db-distributed.md
 │       │   ├── 05-ai-ml-agentic.md
-│       │   └── 06-video-audio-dsp.md
+│       │   ├── 06-video-audio-dsp.md
+│       │   └── literature_frontiers_2026.md
 │       └── scripts/                     # Zero-dependency Python 3.10+ diagnostic probes
-│           ├── bench_guard.py           # Warmup-guarded A/B runner + cgroup v2 & SHA-256 parity
-│           ├── leak_pattern_scan.py     # Static leak/RT-audio/GPU-bench/FSL/N+1 scanner
-│           ├── visual_quality_probe.py  # 1:1 native crop, Laplacian sharpness & temporal sizzle
+│           ├── bench_guard.py           # Shell-free warmup-guarded A/B runner + full SHA-256 parity & rel-IQR gate
+│           ├── leak_pattern_scan.py     # AST-based Python leak/TF32-precision/N+1 + WebGL/FSL/RT-audio scanner
+│           ├── visual_quality_probe.py  # Vectorized 1:1 native crop, Laplacian sharpness & temporal sizzle
 │           └── test_probes.py           # Unit & regression tests for bundled probes
 ├── perf-debug-bench/                    # Reproducible 6-domain A/B benchmark suite (clean baseline)
 │   ├── README.md                        # Setup & evaluation protocol

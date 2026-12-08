@@ -188,6 +188,98 @@ class TestProbeScripts(unittest.TestCase):
             clean_data = json.loads(proc_clean.stdout)
             self.assertEqual(clean_data["total_findings"], 0)
 
+    def test_v22_bench_guard_full_output_parity_past_160_chars(self) -> None:
+        # Regression test for Bug #2: outputs matching first 160 chars but differing later MUST FAIL parity!
+        cmd_a = f'"{sys.executable}" -c "print(\'A\'*170 + \'1\')"'
+        cmd_b = f'"{sys.executable}" -c "print(\'A\'*170 + \'2\')"'
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(SCRIPTS_DIR / "bench_guard.py"),
+                "--cmd-before",
+                cmd_a,
+                "--cmd-after",
+                cmd_b,
+                "--warmup-ms",
+                "10",
+                "--runs",
+                "2",
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertFalse(data["parity"]["ok"])
+        self.assertEqual(data["parity"]["detail"], "sha256_mismatch")
+
+    def test_v22_leak_scanner_ast_ignores_strings_and_catches_tf32_prec(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            # String literals / comments / post-loop SQL must NOT false-positive!
+            (d / "clean_py.py").write_text(
+                'DOC = """\nimport time, torch\nt0 = time.perf_counter()\nx = torch.randn(4, device="cuda")\n'
+                'for uid in ids:\n    cur.execute("SELECT 1")\n"""\n'
+                "def safe_loop(items, cur):\n"
+                "    acc = [x for x in items]\n"
+                "    cur.execute('SELECT 1', acc)\n",
+                encoding="utf-8",
+            )
+            p_clean = subprocess.run(
+                [sys.executable, "-B", str(SCRIPTS_DIR / "leak_pattern_scan.py"), str(d / "clean_py.py"), "--json"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p_clean.returncode, 0)
+            self.assertEqual(json.loads(p_clean.stdout)["total_findings"], 0)
+
+            # GPU-PREC-01: CUDA event timing without explicit TF32/FP32 lock (arXiv:2607.16241)
+            (d / "cuda_unpinned.py").write_text(
+                "import torch\n"
+                "s = torch.cuda.Event(enable_timing=True)\n"
+                "x = torch.randn(8, device='cuda')\n"
+                "torch.cuda.synchronize()\n",
+                encoding="utf-8",
+            )
+            p_prec = subprocess.run(
+                [sys.executable, "-B", str(SCRIPTS_DIR / "leak_pattern_scan.py"), str(d / "cuda_unpinned.py"), "--json"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            rules = {item["rule"] for item in json.loads(p_prec.stdout)["findings"]}
+            self.assertIn("GPU-PREC-01", rules)
+            self.assertNotIn("GPU-BENCH-01", rules)
+
+    def test_v22_visual_probe_mismatched_shapes_and_parity(self) -> None:
+        sys.path.insert(0, str(SCRIPTS_DIR))
+        import visual_quality_probe as vqp  # noqa: E402
+
+        g1 = [[float((x + y) % 10) for x in range(8)] for y in range(8)]
+        g2 = [[float((x + y + 1) % 10) for x in range(6)] for y in range(6)]
+        expected_d1 = sum(abs(g2[y][x] - g1[y][x]) for y in range(6) for x in range(6)) / 36.0
+        s = vqp.temporal_sizzle([g1, g2])
+        self.assertEqual(s["frames"], 2)
+        self.assertAlmostEqual(s["d1_mean"], round(expected_d1, 4), places=4)
+
+        # Verify exact numeric parity between vectorized (NumPy) and pure-Python stdlib paths
+        frames = [[[(x * 3 + y * 5 + f * 2) % 256 * 1.0 for x in range(32)] for y in range(32)] for f in range(4)]
+        orig_np = vqp.HAS_NUMPY
+        try:
+            vqp.HAS_NUMPY = False
+            lap_py = vqp.laplacian_stats(frames[0])
+            siz_py = vqp.temporal_sizzle(frames)
+            if orig_np:
+                vqp.HAS_NUMPY = True
+                self.assertEqual(vqp.laplacian_stats(frames[0]), lap_py)
+                self.assertEqual(vqp.temporal_sizzle(frames), siz_py)
+        finally:
+            vqp.HAS_NUMPY = orig_np
+
 
 if __name__ == "__main__":
     unittest.main()

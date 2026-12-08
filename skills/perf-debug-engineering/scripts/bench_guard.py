@@ -16,12 +16,18 @@ import json
 import math
 import os
 import random
+import shlex
 import statistics
 import subprocess
 import sys
 import time
 from pathlib import Path
 from typing import Any
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 
 def detect_cgroup_quota() -> dict[str, Any]:
@@ -64,13 +70,30 @@ def detect_cgroup_quota() -> dict[str, Any]:
     return info
 
 
+def _parse_cmd_argv(cmd: str) -> list[str]:
+    argv = shlex.split(cmd, posix=(os.name != "nt"))
+    if os.name == "nt":
+        argv = [
+            tok[1:-1] if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ('"', "'") else tok
+            for tok in argv
+        ]
+    if argv and argv[0] in {"python", "python3"}:
+        argv[0] = sys.executable
+    return argv
+
+
 def run_once(cmd: str, timeout_s: float) -> tuple[float, str]:
+    argv = _parse_cmd_argv(cmd)
+    if not argv:
+        raise RuntimeError("Empty command string")
     t0 = time.perf_counter()
     proc = subprocess.run(
-        cmd,
-        shell=True,
+        argv,
+        shell=False,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=timeout_s,
     )
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -106,7 +129,7 @@ def percentile(sorted_vals: list[float], pct: float) -> float:
     return sorted_vals[f] * (c - k) + sorted_vals[c] * (k - f)
 
 
-def benchmark_command(cmd: str, warmup_ms: float, runs: int, timeout_s: float) -> dict[str, Any]:
+def benchmark_command(cmd: str, warmup_ms: float, runs: int, timeout_s: float) -> tuple[dict[str, Any], str]:
     warm_start = time.perf_counter()
     warmup_iters = 0
     last_out = ""
@@ -118,33 +141,50 @@ def benchmark_command(cmd: str, warmup_ms: float, runs: int, timeout_s: float) -
 
     samples: list[float] = []
     outputs: set[str] = set()
-    for _ in range(runs):
+    timed_last_out = last_out
+    for _ in range(max(1, runs)):
         ms, out = run_once(cmd, timeout_s)
         samples.append(ms)
         outputs.add(out)
+        timed_last_out = out
 
     sorted_s = sorted(samples)
     med = statistics.median(sorted_s)
     p95 = percentile(sorted_s, 0.95)
     q1 = percentile(sorted_s, 0.25)
     q3 = percentile(sorted_s, 0.75)
+    iqr = q3 - q1
+    rel_iqr_pct = (iqr / med * 100.0) if med > 0 else 0.0
     ci_lo, ci_hi = bootstrap_median_ci(sorted_s)
-    sha = hashlib.sha256(last_out.encode("utf-8")).hexdigest()
+    sha = hashlib.sha256(timed_last_out.encode("utf-8")).hexdigest()
 
-    return {
+    warnings: list[str] = []
+    if med < 200.0:
+        warnings.append(
+            f"Median {med:.2f} ms < 200 ms: subprocess startup/import overhead may dominate; use in-process harness for sub-200ms kernels."
+        )
+    if rel_iqr_pct > 25.0:
+        warnings.append(
+            f"High timing spread (rel_iqr={rel_iqr_pct:.1f}% > 25%): consider pinning CPU/threads or increasing --runs."
+        )
+
+    stats = {
         "cmd": cmd,
         "warmup_iters": warmup_iters,
-        "runs": runs,
+        "runs": len(samples),
         "median_ms": round(med, 4),
         "p95_ms": round(p95, 4),
-        "iqr_ms": round(q3 - q1, 4),
+        "iqr_ms": round(iqr, 4),
+        "rel_iqr_pct": round(rel_iqr_pct, 2),
         "ci95_ms": [round(ci_lo, 4), round(ci_hi, 4)],
         "min_ms": round(sorted_s[0], 4),
         "max_ms": round(sorted_s[-1], 4),
         "deterministic_output": len(outputs) == 1,
         "output_sha256": sha,
-        "output_sample": last_out[:160],
+        "output_sample": timed_last_out[:160],
+        "warnings": warnings,
     }
+    return stats, timed_last_out
 
 
 def check_parity(out_a: str, out_b: str, float_tol: float | None) -> tuple[bool, str]:
@@ -171,28 +211,41 @@ def main() -> int:
     parser.add_argument("--timeout", type=float, default=60.0, help="Per-run timeout in seconds.")
     parser.add_argument("--float-tol", type=float, default=None, help="Optional numeric tolerance if stdout is a scalar float.")
     parser.add_argument("--min-speedup", type=float, default=1.0, help="Minimum required median speedup ratio (default: 1.0).")
+    parser.add_argument("--max-rel-iqr", type=float, default=None, help="Optional maximum allowed relative IQR spread %% (e.g. 20.0).")
     parser.add_argument("--check-cgroup", action="store_true", help="Inspect container cgroup v2 CPU quota vs BLAS/OMP env.")
     parser.add_argument("--json", action="store_true", help="Emit JSON report.")
     args = parser.parse_args()
 
-    result: dict[str, Any] = {"status": "PASS", "failures": []}
+    result: dict[str, Any] = {"status": "PASS", "failures": [], "warnings": []}
     if args.check_cgroup:
         result["cgroup"] = detect_cgroup_quota()
 
-    before = benchmark_command(args.cmd_before, args.warmup_ms, args.runs, args.timeout)
+    before, before_full_out = benchmark_command(args.cmd_before, args.warmup_ms, args.runs, args.timeout)
     result["before"] = before
+    result["warnings"].extend(f"[before] {w}" for w in before.get("warnings", []))
     if not before["deterministic_output"]:
         result["failures"].append("Baseline command produced non-deterministic stdout across runs.")
+    if args.max_rel_iqr is not None and before["rel_iqr_pct"] > args.max_rel_iqr:
+        result["failures"].append(
+            f"Baseline relative IQR {before['rel_iqr_pct']:.2f}% exceeds --max-rel-iqr {args.max_rel_iqr:.2f}%."
+        )
 
     if args.cmd_after:
-        after = benchmark_command(args.cmd_after, args.warmup_ms, args.runs, args.timeout)
+        after, after_full_out = benchmark_command(args.cmd_after, args.warmup_ms, args.runs, args.timeout)
         result["after"] = after
+        result["warnings"].extend(f"[after] {w}" for w in after.get("warnings", []))
         if not after["deterministic_output"]:
             result["failures"].append("Optimized command produced non-deterministic stdout across runs.")
+        if args.max_rel_iqr is not None and after["rel_iqr_pct"] > args.max_rel_iqr:
+            result["failures"].append(
+                f"Optimized relative IQR {after['rel_iqr_pct']:.2f}% exceeds --max-rel-iqr {args.max_rel_iqr:.2f}%."
+            )
 
-        parity_ok, parity_reason = check_parity(before["output_sample"], after["output_sample"], args.float_tol)
+        # Verify parity against FULL untruncated stdout & SHA-256 (never truncated 160-char output_sample!)
         if before["output_sha256"] == after["output_sha256"]:
             parity_ok, parity_reason = True, "exact_sha256_match"
+        else:
+            parity_ok, parity_reason = check_parity(before_full_out, after_full_out, args.float_tol)
         result["parity"] = {"ok": parity_ok, "detail": parity_reason}
         if not parity_ok:
             result["failures"].append(f"Output parity failed: {parity_reason}")

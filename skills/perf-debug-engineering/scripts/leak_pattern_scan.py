@@ -12,11 +12,18 @@ Zero-dependency Python 3.10+ scanner covering:
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import re
 import sys
+import textwrap
 from pathlib import Path
 from typing import Any
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build", "target"}
 ALLOWED_EXTS = {
@@ -120,37 +127,112 @@ def scan_file(path: Path) -> list[dict[str, Any]]:
                 f"{len(add_listeners)} addEventListener() calls without matching removeEventListener() or AbortController cleanup.",
             )
 
-    # 3. Python / GPU / SQL anti-patterns
+    # 3. Python / GPU / SQL anti-patterns (AST-based to eliminate string-literal & comment false positives)
     if ext == ".py":
-        uses_cuda = bool(
-            re.search(r"""torch\.cuda|device\s*=\s*["']cuda|\.cuda\s*\(""", text)
-        )
-        if uses_cuda and "perf_counter" in text and "cuda.Event" not in text and "synchronize" not in text:
-            ln = next((i + 1 for i, l in enumerate(lines) if "perf_counter" in l), 1)
-            add(
-                "GPU-BENCH-01",
-                "HIGH",
-                ln,
-                "CPU perf_counter used alongside torch.cuda without torch.cuda.Event or torch.cuda.synchronize(); async GPU execution will be under-timed.",
-            )
-        if "onnxruntime" in text and ".run(" in text and "io_binding" not in text:
-            ln = next((i + 1 for i, l in enumerate(lines) if ".run(" in l), 1)
-            add(
-                "ORT-PCIE-01",
-                "MEDIUM",
-                ln,
-                "ONNX Runtime session.run() detected without io_binding(); pure GPU inference timings may be polluted by CPU<->GPU PCIe copies.",
-            )
-        for i, ln in enumerate(lines):
-            if re.match(r"^\s*for\s+.+:\s*$", ln):
-                window = "\n".join(lines[i + 1 : min(len(lines), i + 8)])
-                if re.search(r"\.(execute|query|fetchone|fetchall)\s*\(", window):
-                    add(
-                        "SQL-NPLUS1-01",
-                        "HIGH",
-                        i + 1,
-                        "Database query execution detected inside a Python for-loop (potential N+1 query bottleneck).",
-                    )
+        tree: ast.AST | None = None
+        try:
+            tree = ast.parse(text)
+        except IndentationError:
+            try:
+                tree = ast.parse(textwrap.dedent(text))
+            except SyntaxError:
+                tree = None
+        except SyntaxError:
+            tree = None
+
+        if tree is not None:
+            uses_cuda = False
+            uses_perf_counter = False
+            perf_counter_line = 1
+            has_cuda_sync_or_event = False
+            pins_tf32_or_precision = False
+            imports_ort = False
+            ort_run_line: int | None = None
+            has_io_binding = False
+
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        if alias.name == "onnxruntime" or alias.name.startswith("onnxruntime."):
+                            imports_ort = True
+                elif isinstance(node, ast.ImportFrom):
+                    if node.module and (node.module == "onnxruntime" or node.module.startswith("onnxruntime.")):
+                        imports_ort = True
+                elif isinstance(node, ast.Attribute):
+                    if node.attr == "cuda":
+                        uses_cuda = True
+                    elif node.attr == "perf_counter":
+                        if not uses_perf_counter:
+                            perf_counter_line = getattr(node, "lineno", 1)
+                        uses_perf_counter = True
+                    elif node.attr in {"Event", "synchronize"}:
+                        has_cuda_sync_or_event = True
+                    elif node.attr in {"allow_tf32", "set_float32_matmul_precision"}:
+                        pins_tf32_or_precision = True
+                    elif node.attr == "io_binding":
+                        has_io_binding = True
+                elif isinstance(node, ast.Name):
+                    if node.id == "perf_counter":
+                        if not uses_perf_counter:
+                            perf_counter_line = getattr(node, "lineno", 1)
+                        uses_perf_counter = True
+                elif isinstance(node, ast.Call):
+                    if isinstance(node.func, ast.Attribute):
+                        if node.func.attr == "run" and ort_run_line is None:
+                            ort_run_line = getattr(node, "lineno", 1)
+                        elif node.func.attr in {"synchronize", "Event"}:
+                            has_cuda_sync_or_event = True
+                        elif node.func.attr == "io_binding":
+                            has_io_binding = True
+                        elif node.func.attr == "set_float32_matmul_precision":
+                            pins_tf32_or_precision = True
+                    for kw in node.keywords:
+                        if kw.arg == "device" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str) and kw.value.value.startswith("cuda"):
+                            uses_cuda = True
+
+            if uses_cuda and uses_perf_counter and not has_cuda_sync_or_event:
+                add(
+                    "GPU-BENCH-01",
+                    "HIGH",
+                    perf_counter_line,
+                    "CPU perf_counter used alongside torch.cuda without torch.cuda.Event or torch.cuda.synchronize(); async GPU execution will be under-timed.",
+                )
+            if uses_cuda and (uses_perf_counter or has_cuda_sync_or_event) and not pins_tf32_or_precision:
+                add(
+                    "GPU-PREC-01",
+                    "MEDIUM",
+                    perf_counter_line,
+                    "CUDA timing detected without explicit TF32/FP32 precision lock (allow_tf32 / set_float32_matmul_precision); FP32 vs TF32 drift invalidates ~21.2% of benchmarks (arXiv:2607.16241).",
+                )
+            if imports_ort and ort_run_line is not None and not has_io_binding:
+                add(
+                    "ORT-PCIE-01",
+                    "MEDIUM",
+                    ort_run_line,
+                    "ONNX Runtime session.run() detected without io_binding(); pure GPU inference timings may be polluted by CPU<->GPU PCIe copies.",
+                )
+
+            # Accurate AST-scoped SQL/ORM N+1 loop check (only flags queries inside loop body, at any depth)
+            flagged_loop_lines: set[int] = set()
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.For, ast.AsyncFor)):
+                    loop_ln = getattr(node, "lineno", 1)
+                    if loop_ln in flagged_loop_lines:
+                        continue
+                    for sub in ast.walk(node):
+                        if (
+                            isinstance(sub, ast.Call)
+                            and isinstance(sub.func, ast.Attribute)
+                            and sub.func.attr in {"execute", "executemany", "query", "fetchone", "fetchall"}
+                        ):
+                            flagged_loop_lines.add(loop_ln)
+                            add(
+                                "SQL-NPLUS1-01",
+                                "HIGH",
+                                loop_ln,
+                                "Database query execution detected inside a Python for-loop (potential N+1 query bottleneck).",
+                            )
+                            break
 
     # 4. Real-time Audio DSP callback hazards (C/C++/Rust)
     if ext in {".c", ".cc", ".cpp", ".h", ".hpp", ".rs"}:

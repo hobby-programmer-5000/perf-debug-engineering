@@ -28,6 +28,7 @@ Load **only** the domain reference pack(s) matching the active bottleneck—neve
 | Browser INP/LCP/LoAF/layout thrashing, JS heap leaks, SQL `EXPLAIN`/indexes/MVCC/WAL, DuckDB/Parquet, tail latency p99/OTel | [references/04-web-db-distributed.md](./references/04-web-db-distributed.md) | `scripts/leak_pattern_scan.py`, `scripts/bench_guard.py` |
 | PyTorch/CUDA/Triton kernels, ORT `IoBinding`, quantization, KV-cache serving, agentic context rot, cache TTL, multi-agent cost | [references/05-ai-ml-agentic.md](./references/05-ai-ml-agentic.md) | `scripts/bench_guard.py`, `scripts/leak_pattern_scan.py` |
 | FFmpeg encoding/BT.709, EBU R128 loudness, audio collisions, real-time audio DSP xruns, lock-free SPSC, FTZ/DAZ denormals | [references/06-video-audio-dsp.md](./references/06-video-audio-dsp.md) | `scripts/visual_quality_probe.py`, `scripts/leak_pattern_scan.py` |
+| Empirical silent-regression guards, FP32 vs TF32 baseline traps, FL/`ddmin` limits, KV functional correctness | [references/literature_frontiers_2026.md](./references/literature_frontiers_2026.md) | Load when auditing kernel speedups, `ddmin`/FL cost, or KV compression |
 
 ### Capability-Tier & Coupling Routing (No Model Lock-In)
 - **Fast Execution Tier:** Mechanical edits, static pattern scans, batched independent slices (e.g., 3–6 independent queries/files per worker).
@@ -48,7 +49,7 @@ Execute these stages strictly in order. Do not skip Stage 1 or Stage 5.
 
 ### Stage 2: Isolate Minimal Reproducible Example (MRE)
 1. **Make It Fail Deterministically:** Fix random seeds, input fixtures, thread counts, and hardware state.
-2. **Shrink & Bisect:** Apply Delta Debugging (`ddmin`) to shrink large failing inputs to a 1-minimal reproducer, and use `git bisect run <repro_cmd>` for regressions.
+2. **Shrink & Bisect:** Apply Delta Debugging (`ddmin`) only after reproducing a deterministic failure to shrink large inputs to a 1-minimal reproducer (never use `ddmin` as a Top-1 fault-localization ranker or strip test-failure outcomes from LLM context), and use `git bisect run <repro_cmd>` for regressions.
 3. **Instrument Memory/Concurrency Bugs:** Enable Sanitizers (ASan/TSan/UBSan/MSan), deterministic record-and-replay (`rr`), coverage-guided fuzzing (`libFuzzer`/`AFL++`), or run `scripts/leak_pattern_scan.py` to surface hidden resource leaks.
 
 ### Stage 3: Classify the Bottleneck Regime
@@ -72,7 +73,7 @@ Never claim an optimization or fix is done from static code reading alone (intri
 
 ---
 
-## 10 Hard Anti-Pattern Guardrails (Never Violate)
+## 11 Hard Anti-Pattern Guardrails (Never Violate)
 
 1. **No Blind Optimization:** Never optimize before profiling confirms the target dominates runtime (`%` share).
 2. **No Cold-JIT / DCE Microbenchmarks:** Require time-based warmup (`>= 500 ms`), compiler barriers (`DoNotOptimize`), multiple runs, and output checksums.
@@ -84,6 +85,7 @@ Never claim an optimization or fix is done from static code reading alone (intri
 8. **No Heavy Compute Inside Active LLM Loops:** Isolate `90s+` builds/renders/training externally to avoid 2–5 min prefix cache TTL expiry.
 9. **No Unbounded Context Oscillation:** Enforce iteration caps, no-progress halts, and fresh-context resets past `~150K` tokens.
 10. **No Premature Multi-Agent Splitting:** Avoid splitting tightly-coupled shared-state code across separate builder sessions.
+11. **No Unverified Speedups or Optimal-Code Over-Editing:** Lock exact baseline precision (`TF32` vs `FP32`), verify strict numerical/functional equivalence (never accept `PPL`/`F1` alone for KV compression), and reject unrequested edits to already-optimal code.
 
 ---
 
