@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: ${{ matrix.os }} / Python ${{ matrix.python-version }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python-version: ["3.10", "3.12"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Check .claude/skills copy matches skills/perf-debug-engineering
+        shell: bash
+        run: |
+          for p in SKILL.md scripts references; do
+            git diff --no-index --exit-code "skills/perf-debug-engineering/$p" ".claude/skills/perf-debug-engineering/$p"
+          done
+
+      - name: Check perf-debug-bench fixtures match their golden baseline
+        shell: bash
+        run: |
+          cd perf-debug-bench/_golden_baseline
+          find . -type f | while read -r f; do
+            git diff --no-index --exit-code "$f" "../$f"
+          done
+
+      - name: Run probe unit tests
+        run: python -X utf8 -B skills/perf-debug-engineering/scripts/test_probes.py
+
+      - name: Scan bundled probes for leak and perf anti-patterns
+        run: python -X utf8 -B skills/perf-debug-engineering/scripts/leak_pattern_scan.py --fail-on-high skills/perf-debug-engineering/scripts
