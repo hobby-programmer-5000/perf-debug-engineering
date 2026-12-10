@@ -5,6 +5,8 @@ Enforces:
 - Time-based warmup (>= 500 ms default) to avoid JIT Tier-0 bias
 - Multi-run median, p95, IQR, and deterministic bootstrap 95% CI
 - Output checksum parity (exact SHA-256 or bounded float tolerance)
+- Optional interleaved runs (A,B / B,A) so machine drift hits both sides, and a gate on the lower bound of the
+  paired bootstrap 95% CI of the speedup (`--interleave`, `--min-speedup-ci`)
 - Container cgroup v2 CPU quota vs BLAS/OMP thread oversubscription check
 """
 
@@ -129,7 +131,7 @@ def percentile(sorted_vals: list[float], pct: float) -> float:
     return sorted_vals[f] * (c - k) + sorted_vals[c] * (k - f)
 
 
-def benchmark_command(cmd: str, warmup_ms: float, runs: int, timeout_s: float) -> tuple[dict[str, Any], str]:
+def warmup(cmd: str, warmup_ms: float, timeout_s: float) -> tuple[int, str]:
     warm_start = time.perf_counter()
     warmup_iters = 0
     last_out = ""
@@ -138,16 +140,56 @@ def benchmark_command(cmd: str, warmup_ms: float, runs: int, timeout_s: float) -
         warmup_iters += 1
         if (time.perf_counter() - warm_start) * 1000.0 >= warmup_ms:
             break
+    return warmup_iters, last_out
 
+
+def benchmark_command(cmd: str, warmup_ms: float, runs: int, timeout_s: float) -> tuple[dict[str, Any], str]:
+    warmup_iters, last_out = warmup(cmd, warmup_ms, timeout_s)
     samples: list[float] = []
-    outputs: set[str] = set()
-    timed_last_out = last_out
+    outputs: list[str] = []
     for _ in range(max(1, runs)):
         ms, out = run_once(cmd, timeout_s)
         samples.append(ms)
-        outputs.add(out)
-        timed_last_out = out
+        outputs.append(out)
+    return summarize(cmd, warmup_iters, samples, outputs)
 
+
+def benchmark_interleaved(
+    cmd_a: str, cmd_b: str, warmup_ms: float, runs: int, timeout_s: float
+) -> tuple[tuple[dict[str, Any], str], tuple[dict[str, Any], str]]:
+    """Run A,B on even rounds and B,A on odd rounds, so slow drift in machine load affects both sides."""
+    wa, _ = warmup(cmd_a, warmup_ms, timeout_s)
+    wb, _ = warmup(cmd_b, warmup_ms, timeout_s)
+    sa: list[float] = []
+    sb: list[float] = []
+    oa: list[str] = []
+    ob: list[str] = []
+    for i in range(max(1, runs)):
+        for label in ("AB" if i % 2 == 0 else "BA"):
+            ms, out = run_once(cmd_a if label == "A" else cmd_b, timeout_s)
+            (sa if label == "A" else sb).append(ms)
+            (oa if label == "A" else ob).append(out)
+    return summarize(cmd_a, wa, sa, oa), summarize(cmd_b, wb, sb, ob)
+
+
+def paired_speedup_ci(before: list[float], after: list[float], n_boot: int = 2000, seed: int = 42) -> tuple[float, float]:
+    """Bootstrap 95% CI of median(before)/median(after), resampling run indices (pairs stay together)."""
+    n = min(len(before), len(after))
+    if n < 2:
+        r = statistics.median(before) / max(statistics.median(after), 1e-9)
+        return r, r
+    rng = random.Random(seed)
+    ratios = []
+    for _ in range(n_boot):
+        idx = [rng.randrange(n) for _ in range(n)]
+        ratios.append(statistics.median(before[i] for i in idx) / max(statistics.median(after[i] for i in idx), 1e-9))
+    ratios.sort()
+    return ratios[int(0.025 * n_boot)], ratios[min(n_boot - 1, int(0.975 * n_boot))]
+
+
+def summarize(cmd: str, warmup_iters: int, samples: list[float], outputs_seq: list[str]) -> tuple[dict[str, Any], str]:
+    outputs = set(outputs_seq)
+    timed_last_out = outputs_seq[-1]
     sorted_s = sorted(samples)
     med = statistics.median(sorted_s)
     p95 = percentile(sorted_s, 0.95)
@@ -183,6 +225,7 @@ def benchmark_command(cmd: str, warmup_ms: float, runs: int, timeout_s: float) -
         "output_sha256": sha,
         "output_sample": timed_last_out[:160],
         "warnings": warnings,
+        "samples_ms": [round(x, 4) for x in samples],
     }
     return stats, timed_last_out
 
@@ -211,6 +254,8 @@ def main() -> int:
     parser.add_argument("--timeout", type=float, default=60.0, help="Per-run timeout in seconds.")
     parser.add_argument("--float-tol", type=float, default=None, help="Optional numeric tolerance if stdout is a scalar float.")
     parser.add_argument("--min-speedup", type=float, default=1.0, help="Minimum required median speedup ratio (default: 1.0).")
+    parser.add_argument("--interleave", action="store_true", help="Alternate before/after runs (A,B then B,A) instead of all-before-then-all-after.")
+    parser.add_argument("--min-speedup-ci", type=float, default=None, help="Require the lower bound of the paired bootstrap 95%% CI of the speedup to reach this (e.g. 2.0 for 'at least 2x').")
     parser.add_argument("--max-rel-iqr", type=float, default=None, help="Optional maximum allowed relative IQR spread %% (e.g. 20.0).")
     parser.add_argument("--check-cgroup", action="store_true", help="Inspect container cgroup v2 CPU quota vs BLAS/OMP env.")
     parser.add_argument("--json", action="store_true", help="Emit JSON report.")
@@ -220,7 +265,12 @@ def main() -> int:
     if args.check_cgroup:
         result["cgroup"] = detect_cgroup_quota()
 
-    before, before_full_out = benchmark_command(args.cmd_before, args.warmup_ms, args.runs, args.timeout)
+    if args.cmd_after and args.interleave:
+        (before, before_full_out), (after_il, after_il_out) = benchmark_interleaved(
+            args.cmd_before, args.cmd_after, args.warmup_ms, args.runs, args.timeout)
+    else:
+        before, before_full_out = benchmark_command(args.cmd_before, args.warmup_ms, args.runs, args.timeout)
+    result["interleaved"] = bool(args.cmd_after and args.interleave)
     result["before"] = before
     result["warnings"].extend(f"[before] {w}" for w in before.get("warnings", []))
     if not before["deterministic_output"]:
@@ -231,7 +281,10 @@ def main() -> int:
         )
 
     if args.cmd_after:
-        after, after_full_out = benchmark_command(args.cmd_after, args.warmup_ms, args.runs, args.timeout)
+        if args.interleave:
+            after, after_full_out = after_il, after_il_out
+        else:
+            after, after_full_out = benchmark_command(args.cmd_after, args.warmup_ms, args.runs, args.timeout)
         result["after"] = after
         result["warnings"].extend(f"[after] {w}" for w in after.get("warnings", []))
         if not after["deterministic_output"]:
@@ -252,10 +305,16 @@ def main() -> int:
 
         speedup = before["median_ms"] / max(after["median_ms"], 1e-9)
         reduction_pct = (1.0 - after["median_ms"] / max(before["median_ms"], 1e-9)) * 100.0
+        ci_lo, ci_hi = paired_speedup_ci(before["samples_ms"], after["samples_ms"])
         result["comparison"] = {
             "speedup_x": round(speedup, 4),
+            "speedup_ci95": [round(ci_lo, 4), round(ci_hi, 4)],
             "latency_reduction_pct": round(reduction_pct, 2),
         }
+        if args.min_speedup_ci is not None and ci_lo < args.min_speedup_ci:
+            result["failures"].append(
+                f"Speedup CI95 lower bound {ci_lo:.2f}x below required {args.min_speedup_ci:.2f}x."
+            )
         if speedup < args.min_speedup:
             result["failures"].append(
                 f"Speedup {speedup:.2f}x below required minimum {args.min_speedup:.2f}x."
