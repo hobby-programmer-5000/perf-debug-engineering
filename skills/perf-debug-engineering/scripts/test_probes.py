@@ -188,6 +188,23 @@ class TestProbeScripts(unittest.TestCase):
             clean_data = json.loads(proc_clean.stdout)
             self.assertEqual(clean_data["total_findings"], 0)
 
+    def test_bench_guard_interleaved_and_speedup_ci_gate(self) -> None:
+        slow = f'"{sys.executable}" -c "import time; time.sleep(0.3); print(7)"'
+        fast = f'"{sys.executable}" -c "print(7)"'
+        base = [sys.executable, str(SCRIPTS_DIR / "bench_guard.py"), "--cmd-before", slow, "--cmd-after", fast,
+                "--warmup-ms", "1", "--runs", "4", "--interleave", "--json"]
+        ok = subprocess.run(base + ["--min-speedup-ci", "1.05"], capture_output=True, text=True, check=False)
+        self.assertEqual(ok.returncode, 0, ok.stderr + ok.stdout)
+        data = json.loads(ok.stdout)
+        self.assertTrue(data["interleaved"])
+        lo, hi = data["comparison"]["speedup_ci95"]
+        self.assertLessEqual(lo, data["comparison"]["speedup_x"])
+        self.assertGreaterEqual(hi, data["comparison"]["speedup_x"])
+        self.assertEqual((len(data["before"]["samples_ms"]), len(data["after"]["samples_ms"])), (4, 4))
+        bad = subprocess.run(base + ["--min-speedup-ci", "1000"], capture_output=True, text=True, check=False)
+        self.assertEqual(bad.returncode, 1, bad.stdout)
+        self.assertTrue(any("CI95 lower bound" in f for f in json.loads(bad.stdout)["failures"]))
+
     def test_v22_bench_guard_full_output_parity_past_160_chars(self) -> None:
         # Regression test for Bug #2: outputs matching first 160 chars but differing later MUST FAIL parity!
         cmd_a = f'"{sys.executable}" -c "print(\'A\'*170 + \'1\')"'
