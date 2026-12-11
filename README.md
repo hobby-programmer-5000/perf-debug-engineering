@@ -29,17 +29,20 @@ perf-debug-engineering/
 │       │   ├── 06-video-audio-dsp.md
 │       │   └── literature_frontiers_2026.md
 │       └── scripts/                     # Zero-dependency Python 3.10+ diagnostic probes
-│           ├── bench_guard.py           # Shell-free warmup-guarded A/B runner + full SHA-256 parity & rel-IQR gate
+│           ├── bench_guard.py           # Shell-free warmup-guarded A/B runner (Windows .cmd/.bat shims via cmd.exe) + full SHA-256 parity & rel-IQR gate
 │           ├── leak_pattern_scan.py     # AST-based Python leak/TF32-precision/N+1 + WebGL/FSL/RT-audio scanner
 │           ├── visual_quality_probe.py  # Vectorized 1:1 native crop, Laplacian sharpness & temporal sizzle
-│           └── test_probes.py           # Unit & regression tests for bundled probes
+│           ├── test_probes.py           # Unit & regression tests for bundled probes
+│           └── test_audit_regressions.py # Regression tests for the 2026-12 audit fixes
 ├── perf-debug-bench/                    # Reproducible 6-domain A/B benchmark suite (clean baseline)
 │   ├── README.md                        # Setup & evaluation protocol
 │   ├── PROMPTS.md                       # Isolated zero-hint Arm A / Arm B / Clean-Room prompts
 │   ├── grade_suite.py                   # Deterministic RLVR grader (T1–T6)
 │   ├── reset_suite.py                   # Golden baseline snapshot & reset utility
 │   ├── t1_debug_race/ ... t6_video_audio_dsp/
-│   └── _golden_baseline/
+│   └── _golden_baseline/                # Sealed fixtures + oracles the grader runs (see perf-debug-bench/README.md)
+├── tests/
+│   └── test_perf_debug_bench.py         # Grader & reset regression tests (run on temporary copies)
 ├── LICENSE                              # MIT License
 └── README.md
 ```
@@ -109,7 +112,11 @@ python -B skills/perf-debug-engineering/scripts/visual_quality_probe.py \
 
 # 4. Run probe unit & regression tests
 python -B skills/perf-debug-engineering/scripts/test_probes.py
+python -B skills/perf-debug-engineering/scripts/test_audit_regressions.py
+python -B tests/test_perf_debug_bench.py
 ```
+
+`bench_guard.py` runs each command without a shell. On Linux/macOS the string is split with POSIX `shlex` rules. On Windows the command line goes to the program unchanged (only the first token is resolved through PATH, so `npm`/`npx` `.cmd` shims run; cmd.exe then interprets `%VAR%`, `&` and `^` in their arguments), except that a command with single quotes and no double quotes, such as `python -c 'print(1)'`, is split with POSIX quoting (backslashes kept as written) so it runs as in a POSIX shell. A leading `python`/`python3` is the running interpreter. On Windows `--timeout` kills the whole process tree, so it also bounds shims that start child processes.
 
 ---
 
@@ -138,7 +145,7 @@ python -B perf-debug-bench/reset_suite.py --all
 - **Blind Routing Accuracy:** `24/24 (100%)` across Balanced and Frontier capability tiers with zero collision against existing skills.
 - **Full 6-Domain Skill Validation (`Arm B`):** **`6/6 tasks (28/28 checks) PASS`** across `T1`–`T6` (including `T3` 64.9× Top-K / 23.4× log-parser in-process speedups, `T4` 2 batched layout passes / 5 bounded listeners across 10× re-renders / 548× SQL speedup / p99 `845.8 ms → 40.1 ms` at `+2.05%` extra load, and `T6` lock-free `alignas(64)` atomic + x86/ARM64 FTZ/DAZ).
 - **Stage 5 Clean-Room Audit Verification:** An independent read-only Frontier audit on `T4` autonomously executed bundled probes plus custom adversarial probes (Node DOM-Spy, 50× re-render leak test, SQL 0-order/refunded edge oracle, multi-seed fan-out causality check) and exposed an overly rigid static grader check—leading directly to replacing it with a real runtime Node DOM-Spy gate.
-- **Honest Benchmark Note:** On small (~60–110 line) self-contained synthetic tasks where assertions live inside the same file (`T1`, `T2`, `T5`, `T6`), modern models can also pass raw checklists without the skill. The clearest skill lift appears in **quantitative engineering guardrails beyond the checklist** (`>= 256 MB` GPU L2 flush, `>= 90s` compute externalization, hardware FTZ/DAZ, API-safe yielding thresholds, cold-import isolation) and **Stage 5 adversarial runtime verification**.
+- **Honest Benchmark Note:** On small (~30–90 line per file) synthetic fixtures (`T1`, `T2`, `T5`, `T6`), modern models can also pass raw checklists without the skill. The clearest skill lift appears in **quantitative engineering guardrails beyond the checklist** (`>= 256 MB` GPU L2 flush, `>= 90s` compute externalization, hardware FTZ/DAZ, API-safe yielding thresholds, cold-import isolation) and **Stage 5 adversarial runtime verification**.
 
 ---
 

@@ -58,7 +58,7 @@ Always classify a kernel before rewriting it:
 1. **Release Flags & Target ISA:** Enable `-O3` / `Release`, check `-march=native` (or explicit AVX2/ARM NEON target tiers) and `-fno-math-errno` / fast-math *only* when numerical tolerances permit.
 2. **ThinLTO:** Enables near-full cross-module inlining and dead-code stripping with parallel incremental build scalability.
 3. **PGO / AutoFDO:** Feed representative production/benchmark profiles (or PMU samples via AutoFDO) to guide branch layout, inlining, and hot/cold code splitting.
-4. **Post-Link Binary Optimization (BOLT):** Rewrites final linked binary layout using hardware branch samples (e.g., Intel LBR), delivering up to `+8%` over FDO+LTO on large datacenter services, `+20.4%` on GCC/Clang over FDO+LTO, and `+52.1%` over non-FDO/LTO builds.
+4. **Post-Link Binary Optimization (BOLT):** Rewrites final linked binary layout using hardware branch samples (e.g., Intel LBR), delivering up to `+8%` over profile-guided function reordering + LTO on data-center services (BOLT, [arXiv:1807.06735](https://arxiv.org/abs/1807.06735)), `+20.4%` on GCC/Clang over FDO+LTO, and `+52.1%` over non-FDO/LTO builds.
 5. **JIT vs NativeAOT Trade-Off:** Dynamic PGO JIT frequently beats static AOT in peak steady-state CPU throughput (`~9–23%`), whereas AOT wins cold-start latency, RSS memory footprint, and short-lived CLI/serverless bursts. Measure both when both are available.
 
 ### 3.3 Safe Refactoring & FFI Migration Gate

@@ -24,7 +24,7 @@ Measure per-unit hardware throughput relative to theoretical peak (`SOL %`) via 
 
 ### 1.3 Browser GPU Timing & Inspection Caveats
 - **Never trust `performance.now()` for GPU execution:** It measures CPU command encoding/submission only.
-- **WebGPU `timestamp-query` Quantization:** Request `'timestamp-query'`, attach `timestampWrites` to passes, resolve to staging buffer, decode `BigUint64Array`. Note that browsers quantize timestamps (~`100 us` or `2^16 ns = 65,536 ns`) for side-channel safety unless `--enable-webgpu-developer-features` is enabled.
+- **WebGPU `timestamp-query` Quantization:** Request `'timestamp-query'`, attach `timestampWrites` to passes, resolve to staging buffer, decode `BigUint64Array`. Note that Chrome quantizes WebGPU timestamps to `100 us` for side-channel safety unless the WebGPU Developer Features flag is enabled.
 - **Inspectors:** Use RenderDoc (native or browser with sandbox debug flags) for D3D12/Vulkan captures, Spector.js for WebGL2, and WebGPU Inspector extensions for WebGPU.
 - **Always Profile Main Thread Before Splitting Bundles:** On heavy 3D web apps, CPU synchronous geometry/BVH builds (`computeBoundsTree()`) or synchronous shader error checks (`renderer.debug.checkShaderErrors = true` calling `getProgramInfoLog()`) routinely dwarf JS bundle parse time. Move BVH builds to idle slices (`requestIdleCallback` with `~6 ms` budget after 2 `requestAnimationFrame`s) and disable `checkShaderErrors` in production builds.
 
@@ -35,7 +35,7 @@ Measure per-unit hardware throughput relative to theoretical peak (`SOL %`) via 
 ### 2.1 Draw Calls, GPU Offloading & Culling
 - **Move Dynamic Vertex Math to GPU:** Never evaluate wave/particle/orbit trig loops on CPU and re-upload large `Float32Array` position+normal buffers every frame.
   - Analytical displacement & tangent-bitangent (`B x T`) normals directly in the vertex shader cut CPU time by 100x+ and PCIe upload to `0 KB/frame`.
-  - When CPU PDE stepping is required, upload a compact single-channel `R16F` (`HalfFloatType`) `DataTexture` for Vertex Texture Fetch (VTF) instead of full `vec3` position+normal buffers (`-93.75%` PCIe bandwidth).
+  - When CPU PDE stepping is required, upload a compact single-channel `R16F` (`HalfFloatType`) `DataTexture` for Vertex Texture Fetch (VTF) instead of full `vec3` position+normal buffers (`~-92%` PCIe bandwidth vs `vec3` position+normal float buffers).
 - **Batching & Meshlets:**
   - `THREE.InstancedMesh` for identical geometry+material; `THREE.BatchedMesh` or static geometry merging for heterogeneous static architecture.
   - For Task/Mesh Shader pipelines, cap meshlets at **64 vertices and 126 primitives** (`3 * 126 + 4 = 382 B <= 384 B`, aligning cleanly to 3 x 128B blocks).

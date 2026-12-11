@@ -16,7 +16,7 @@ Load this pack when debugging or optimizing browser rendering, Core Web Vitals, 
 ### 1.2 Main-Thread Responsiveness, LoAF & Yielding
 - **Long Animation Frames (LoAF) API:** Observe `{ type: 'long-animation-frame', buffered: true }` via `PerformanceObserver` to catch rendering delays `> 50 ms` with per-script URL and handler attribution.
 - **Yielding Without Queue Starvation:**
-  - Avoid naive `setTimeout(fn, 0)` loops for splitting long tasks (continuations drop to queue tail and clamp to `~5 ms` after 5 nested rounds).
+  - Avoid naive `setTimeout(fn, 0)` loops for splitting long tasks (continuations drop to queue tail and clamp to `>= 4 ms` once nesting exceeds 5 levels).
   - Use **`scheduler.yield()`** to let pending user input and paint run immediately while keeping continuation priority.
   - Use **`requestIdleCallback(cb, { timeout })`** for non-critical background work (e.g., deferred 3D BVH construction, index warmup); always specify `timeout` for required work.
   - **API-Safe Empirical Yielding Gate:** Measure actual loop duration before refactoring a synchronous public API into an `async`/chunked yielding pipeline. Only split and yield when real workloads exceed the `50 ms` LoAF threshold—do not break synchronous caller contracts for sub-`15 ms` hot paths without empirical blocking evidence.

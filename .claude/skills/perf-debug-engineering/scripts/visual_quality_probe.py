@@ -8,6 +8,9 @@ Computes:
 
 Supports PNG/JPG/BMP/TIFF via Pillow when installed, plus built-in zero-dependency
 support for binary PGM (P5) and PPM (P6) images for offline/stdlib testing.
+
+--frames-dir frames are ordered by natural (numeric-aware) file name, so frame_2 comes before frame_10.
+--max-sizzle-d2 fails the run when d2 cannot be measured (fewer than 3 frames).
 """
 
 from __future__ import annotations
@@ -16,6 +19,7 @@ import argparse
 import json
 import math
 import operator
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -94,10 +98,19 @@ def _read_pnm(path: Path) -> tuple[int, int, list[list[float]]]:
     return w, h, grid
 
 
+def natural_key(name: str) -> list[Any]:
+    """Sort key that orders ASCII digit runs numerically: frame_2 < frame_10. Other digits (e.g. superscripts) are text."""
+    return [(0, int(part), "") if k % 2 else (1, 0, part.lower()) for k, part in enumerate(re.split(r"([0-9]+)", name))]
+
+
 def load_luma_grid(path: Path) -> tuple[int, int, list[list[float]], Any]:
     if path.suffix.lower() in (".pgm", ".ppm"):
         w, h, grid = _read_pnm(path)
-        return w, h, grid, None
+        img = None
+        if HAS_PIL:  # Pillow reads PGM/PPM too; keep an image so --out-dir can save crops
+            with Image.open(path) as raw_img:
+                img = raw_img.convert("RGB")
+        return w, h, grid, img
     if not HAS_PIL:
         raise RuntimeError(
             f"Pillow is required to read {path.suffix} images (install pillow or pass .pgm/.ppm)."
@@ -220,6 +233,8 @@ def main() -> int:
     parser.add_argument("--min-lap-mean", type=float, default=None, help="Optional fail threshold for center Laplacian mean.")
     parser.add_argument("--json", action="store_true", help="Emit JSON output.")
     args = parser.parse_args()
+    if args.crop_size < 3:
+        parser.error("--crop-size must be at least 3 (the Laplacian needs a 3x3 neighborhood).")
 
     paths: list[Path] = []
     if args.image:
@@ -227,7 +242,7 @@ def main() -> int:
     elif args.frames_dir:
         d = Path(args.frames_dir)
         exts = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".pgm", ".ppm"}
-        paths = sorted(p for p in d.iterdir() if p.is_file() and p.suffix.lower() in exts)
+        paths = sorted((p for p in d.iterdir() if p.is_file() and p.suffix.lower() in exts), key=lambda p: natural_key(p.name))
     else:
         parser.error("Provide either --image or --frames-dir.")
 
@@ -257,11 +272,19 @@ def main() -> int:
     avg_p95 = round(sum(f["lap_p95"] for f in per_frame) / len(per_frame), 4)
 
     failures: list[str] = []
+    warnings: list[str] = []
     if args.min_lap_mean is not None and avg_lap < args.min_lap_mean:
         failures.append(f"Center Laplacian mean {avg_lap} < min threshold {args.min_lap_mean}")
-    if args.max_sizzle_d2 is not None and sizzle["d2_mean"] is not None:
-        if sizzle["d2_mean"] > args.max_sizzle_d2:
+    if args.max_sizzle_d2 is not None:
+        if sizzle["d2_mean"] is None:
+            failures.append(
+                f"Temporal sizzle d2 is not measurable: it needs at least 3 frames, got {len(paths)} "
+                "(--max-sizzle-d2 was set)"
+            )
+        elif sizzle["d2_mean"] > args.max_sizzle_d2:
             failures.append(f"Temporal sizzle d2 {sizzle['d2_mean']} > max threshold {args.max_sizzle_d2}")
+    if out_dir and not saved_crops:
+        warnings.append(f"--out-dir was given but no crops were saved: Pillow is not installed ({out_dir}).")
 
     report = {
         "status": "FAIL" if failures else "PASS",
@@ -270,6 +293,7 @@ def main() -> int:
         "center_lap_p95_avg": avg_p95,
         "temporal_sizzle": sizzle,
         "saved_crops": saved_crops,
+        "warnings": warnings,
         "failures": failures,
         "frames": per_frame[:20],
     }
@@ -283,6 +307,8 @@ def main() -> int:
             print(
                 f"  Temporal Shimmer    : d1_mean={sizzle['d1_mean']}, d2_mean={sizzle['d2_mean']} (d2_max={sizzle['d2_max']})"
             )
+        for w in warnings:
+            print(f"  [WARN] {w}")
         for f in failures:
             print(f"  [FAIL] {f}")
 
