@@ -82,7 +82,7 @@ Never claim an optimization or fix is done from static code reading alone (intri
 5. **No PCIe Copy Contamination:** Separate host-to-device transfer cost from pure GPU inference (`IoBinding` vs E2E serving).
 6. **No Thumbnail-Only or Spectrogram-Only Approval:** Require 1:1 native crops, consecutive-frame sizzle checks, and direct audio listening.
 7. **No Static-Reading-Only Sign-Off:** Pair code review with executable probes and live runtime checks.
-8. **No Heavy Compute Inside Active LLM Loops:** Isolate `90s+` builds/renders/training externally to avoid 2–5 min prefix cache TTL expiry.
+8. **No Heavy Compute Inside Active LLM Loops:** Isolate `90s+` builds/renders/training externally to avoid prefix-cache TTL expiry (5 min default on Anthropic).
 9. **No Unbounded Context Oscillation:** Enforce iteration caps, no-progress halts, and fresh-context resets past `~150K` tokens.
 10. **No Premature Multi-Agent Splitting:** Avoid splitting tightly-coupled shared-state code across separate builder sessions.
 11. **No Unverified Speedups or Optimal-Code Over-Editing:** Lock exact baseline precision (`TF32` vs `FP32`), verify strict numerical/functional equivalence (never accept `PPL`/`F1` alone for KV compression), and reject unrequested edits to already-optimal code.
@@ -112,3 +112,5 @@ python -B "<SKILL_DIR>/scripts/leak_pattern_scan.py" <target_file_or_dir> --json
 # 3. 1:1 native pixel crop, Laplacian sharpness & multi-frame temporal sizzle probe
 python -B "<SKILL_DIR>/scripts/visual_quality_probe.py" --frames-dir <dir> --crop-size 420 --out-dir <qa_out>
 ```
+
+`bench_guard.py` runs each command without a shell. On Linux/macOS the string is split with POSIX `shlex` rules. On Windows the command line goes to the program unchanged (only the first token is resolved through PATH, so `npm`/`npx` `.cmd` shims run; cmd.exe then interprets `%VAR%`, `&` and `^` in their arguments), except that a command with single quotes and no double quotes, such as `python -c 'print(1)'`, is split with POSIX quoting (backslashes kept as written) so it runs as in a POSIX shell. A leading `python`/`python3` is the running interpreter. On Windows `--timeout` kills the whole process tree, so it also bounds shims that start child processes.

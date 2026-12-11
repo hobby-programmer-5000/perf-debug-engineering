@@ -8,6 +8,16 @@ Enforces:
 - Optional interleaved runs (A,B / B,A) so machine drift hits both sides, and a gate on the lower bound of the
   paired bootstrap 95% CI of the speedup (`--interleave`, `--min-speedup-ci`)
 - Container cgroup v2 CPU quota vs BLAS/OMP thread oversubscription check
+- A failing, hanging or unstartable command is reported as status FAIL (JSON still emitted), never a traceback
+
+Commands run without a shell. On POSIX the string is split with shlex (POSIX rules). On Windows the command line is
+passed to CreateProcess unchanged, so the child parses the same argv it would get from a shell; only the first token is
+resolved through PATH/PATHEXT, which lets `.cmd`/`.bat` shims such as npm and npx run (Windows starts those through
+cmd.exe, which interprets `%VAR%`, `&` and `^` in their arguments). Exception: a Windows command that contains single
+quotes and no double quotes (`python -c 'print(1)'`) is split with shlex POSIX quoting, backslashes kept as written,
+and rebuilt with Windows quoting, so it runs as in a POSIX shell; if its quotes do not balance it is passed unchanged.
+A leading `python`/`python3` token is replaced by the running interpreter on every platform. On Windows a timeout
+kills the whole process tree (`taskkill /T /F`), so `--timeout` also bounds shims whose children hold the output pipes.
 """
 
 from __future__ import annotations
@@ -19,6 +29,7 @@ import math
 import os
 import random
 import shlex
+import shutil
 import statistics
 import subprocess
 import sys
@@ -72,38 +83,100 @@ def detect_cgroup_quota() -> dict[str, Any]:
     return info
 
 
-def _parse_cmd_argv(cmd: str) -> list[str]:
-    argv = shlex.split(cmd, posix=(os.name != "nt"))
+PYTHON_ALIASES = {"python", "python3"}
+
+
+def _split_first_token(cmd: str) -> tuple[str, str]:
+    """Split a Windows command line into its program token (quotes removed) and the untouched remainder."""
+    s = cmd.lstrip()
+    if s.startswith('"'):
+        end = s.find('"', 1)
+        if end < 0:
+            return s[1:], ""
+        return s[1:end], s[end + 1 :]
+    first = s.split(None, 1)[0] if s.strip() else ""
+    return first, s[len(first) :]
+
+
+def _split_single_quoted(cmd: str) -> list[str] | None:
+    """POSIX-quote split of a Windows command written with single quotes only; None when that rule does not apply."""
+    if "'" not in cmd or '"' in cmd:
+        return None
+    lex = shlex.shlex(cmd, posix=True)
+    lex.whitespace_split = True
+    lex.commenters = ""
+    lex.escape = ""  # keep backslashes: they are path separators on Windows
+    try:
+        return list(lex)
+    except ValueError:  # unbalanced quote, e.g. an apostrophe: pass the line unchanged
+        return None
+
+
+def _resolve_program(first: str) -> str:
+    return sys.executable if first in PYTHON_ALIASES else (shutil.which(first) or first)
+
+
+def build_command(cmd: str) -> str | list[str]:
+    """Return what subprocess should start: a command-line string on Windows, an argv list elsewhere."""
     if os.name == "nt":
-        argv = [
-            tok[1:-1] if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ('"', "'") else tok
-            for tok in argv
-        ]
-    if argv and argv[0] in {"python", "python3"}:
+        argv = _split_single_quoted(cmd)
+        if argv:
+            return subprocess.list2cmdline([_resolve_program(argv[0]), *argv[1:]])
+        first, rest = _split_first_token(cmd)
+        if not first:
+            raise RuntimeError("Empty command string")
+        return subprocess.list2cmdline([_resolve_program(first)]) + rest
+    argv = shlex.split(cmd, posix=True)
+    if not argv:
+        raise RuntimeError("Empty command string")
+    if argv[0] in PYTHON_ALIASES:
         argv[0] = sys.executable
     return argv
 
 
+def _kill_tree(proc: subprocess.Popen[str]) -> None:
+    """Kill proc and, on Windows, every process it started (a .cmd shim's child keeps the output pipes open)."""
+    if os.name == "nt":
+        taskkill = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "taskkill.exe"
+        try:
+            subprocess.run([str(taskkill), "/T", "/F", "/PID", str(proc.pid)], capture_output=True, timeout=10,
+                           check=False)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    proc.kill()
+
+
 def run_once(cmd: str, timeout_s: float) -> tuple[float, str]:
-    argv = _parse_cmd_argv(cmd)
-    if not argv:
-        raise RuntimeError("Empty command string")
+    """Run cmd once; raise RuntimeError (never a raw subprocess error) on failure, timeout or start failure."""
+    command = build_command(cmd)
     t0 = time.perf_counter()
-    proc = subprocess.run(
-        argv,
-        shell=False,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=timeout_s,
-    )
+    try:
+        proc = subprocess.Popen(
+            command,
+            shell=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except OSError as exc:
+        raise RuntimeError(f"Command could not be started ({exc}): {cmd}") from exc
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout_s)
+    except subprocess.TimeoutExpired as exc:
+        _kill_tree(proc)
+        try:
+            proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass  # a process outside the tree still holds a pipe; give up on its output
+        raise RuntimeError(f"Command timed out after {timeout_s:g} s: {cmd}") from exc
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     if proc.returncode != 0:
         raise RuntimeError(
-            f"Command failed (exit={proc.returncode}): {cmd}\nstderr={proc.stderr.strip()[:400]}"
+            f"Command failed (exit={proc.returncode}): {cmd}\nstderr={stderr.strip()[:400]}"
         )
-    return elapsed_ms, proc.stdout.strip()
+    return elapsed_ms, stdout.strip()
 
 
 def bootstrap_median_ci(samples: list[float], n_boot: int = 1000, seed: int = 42) -> tuple[float, float]:
@@ -265,26 +338,38 @@ def main() -> int:
     if args.check_cgroup:
         result["cgroup"] = detect_cgroup_quota()
 
-    if args.cmd_after and args.interleave:
-        (before, before_full_out), (after_il, after_il_out) = benchmark_interleaved(
-            args.cmd_before, args.cmd_after, args.warmup_ms, args.runs, args.timeout)
-    else:
-        before, before_full_out = benchmark_command(args.cmd_before, args.warmup_ms, args.runs, args.timeout)
     result["interleaved"] = bool(args.cmd_after and args.interleave)
-    result["before"] = before
-    result["warnings"].extend(f"[before] {w}" for w in before.get("warnings", []))
-    if not before["deterministic_output"]:
-        result["failures"].append("Baseline command produced non-deterministic stdout across runs.")
-    if args.max_rel_iqr is not None and before["rel_iqr_pct"] > args.max_rel_iqr:
-        result["failures"].append(
-            f"Baseline relative IQR {before['rel_iqr_pct']:.2f}% exceeds --max-rel-iqr {args.max_rel_iqr:.2f}%."
-        )
+    before: dict[str, Any] | None = None
+    after: dict[str, Any] | None = None
+    before_full_out = after_full_out = ""
+    if args.cmd_after and args.interleave:
+        try:
+            (before, before_full_out), (after, after_full_out) = benchmark_interleaved(
+                args.cmd_before, args.cmd_after, args.warmup_ms, args.runs, args.timeout)
+        except RuntimeError as exc:
+            result["failures"].append(f"interleaved before/after run failed: {exc}")
+    else:
+        try:
+            before, before_full_out = benchmark_command(args.cmd_before, args.warmup_ms, args.runs, args.timeout)
+        except RuntimeError as exc:
+            result["failures"].append(f"before command failed: {exc}")
+        if args.cmd_after:
+            try:
+                after, after_full_out = benchmark_command(args.cmd_after, args.warmup_ms, args.runs, args.timeout)
+            except RuntimeError as exc:
+                result["failures"].append(f"after command failed: {exc}")
 
-    if args.cmd_after:
-        if args.interleave:
-            after, after_full_out = after_il, after_il_out
-        else:
-            after, after_full_out = benchmark_command(args.cmd_after, args.warmup_ms, args.runs, args.timeout)
+    if before is not None:
+        result["before"] = before
+        result["warnings"].extend(f"[before] {w}" for w in before.get("warnings", []))
+        if not before["deterministic_output"]:
+            result["failures"].append("Baseline command produced non-deterministic stdout across runs.")
+        if args.max_rel_iqr is not None and before["rel_iqr_pct"] > args.max_rel_iqr:
+            result["failures"].append(
+                f"Baseline relative IQR {before['rel_iqr_pct']:.2f}% exceeds --max-rel-iqr {args.max_rel_iqr:.2f}%."
+            )
+
+    if after is not None:
         result["after"] = after
         result["warnings"].extend(f"[after] {w}" for w in after.get("warnings", []))
         if not after["deterministic_output"]:
@@ -294,6 +379,7 @@ def main() -> int:
                 f"Optimized relative IQR {after['rel_iqr_pct']:.2f}% exceeds --max-rel-iqr {args.max_rel_iqr:.2f}%."
             )
 
+    if before is not None and after is not None:
         # Verify parity against FULL untruncated stdout & SHA-256 (never truncated 160-char output_sample!)
         if before["output_sha256"] == after["output_sha256"]:
             parity_ok, parity_reason = True, "exact_sha256_match"
@@ -327,15 +413,17 @@ def main() -> int:
         print(json.dumps(result, indent=2, ensure_ascii=False))
     else:
         print(f"[{result['status']}] bench_guard")
-        print(
-            f"  Before: median={before['median_ms']} ms (p95={before['p95_ms']}, IQR={before['iqr_ms']}, warmup={before['warmup_iters']}x)"
-        )
-        if "after" in result:
-            a = result["after"]
-            c = result["comparison"]
+        if before is not None:
+            print(
+                f"  Before: median={before['median_ms']} ms (p95={before['p95_ms']}, IQR={before['iqr_ms']}, warmup={before['warmup_iters']}x)"
+            )
+        if after is not None:
+            a = after
             print(
                 f"  After : median={a['median_ms']} ms (p95={a['p95_ms']}, IQR={a['iqr_ms']}, warmup={a['warmup_iters']}x)"
             )
+        if "comparison" in result:
+            c = result["comparison"]
             print(
                 f"  Delta : {c['speedup_x']:.2f}x ({c['latency_reduction_pct']:+.2f}%) | parity={result['parity']['detail']}"
             )

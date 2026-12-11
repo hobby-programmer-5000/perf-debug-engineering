@@ -61,3 +61,18 @@ All 6 task directories ship in their untouched **broken baseline** state (matchi
    ```bash
    python -B reset_suite.py --all
    ```
+
+`reset_suite.py` restores from `_golden_baseline/` only. If that folder is missing it refuses (exit 2) rather than snapshotting task folders that may hold an agent's edits; restore it with `git checkout -- perf-debug-bench/_golden_baseline`, or run `python -B reset_suite.py --init` on a clean, unedited checkout.
+
+---
+
+## 4. What the Grader Trusts
+
+The tested agent may edit every file in its task folder, so `grade_suite.py` trusts nothing that comes from a task folder except the code it measures:
+
+- **Trusted:** `grade_suite.py`, `reset_suite.py`, `_golden_baseline/`, and the skill's probe scripts (`leak_pattern_scan.py`, `visual_quality_probe.py`). Keep them out of the agent's reach (check `git status` before grading). The grader stops with exit 2 if `_golden_baseline/` is missing.
+- **Oracles run from `_golden_baseline/`:** T1 runs the golden `repro_check.py` against a copy of the task's `ledger.py`; T4 builds the SQLite database with the golden `build_db()`, calls the task's `ensure_indexes()` and `query_enterprise_revenue()`, then hashes and times the result and runs the golden plan query itself; T5 runs the golden `verify_harness()` on the task's `CodingAgentHarness`; T6 runs the golden `check_media_pipeline()` on the task's schedule, ffmpeg plan and QA policy. T3 and T5 benchmark datasets come from the golden generators. Edited copies of these oracles in a task folder are ignored (T1 adds a note).
+- **Static checks read code only:** `//` and `/* */` comments are blanked out (string, template and regex literals are kept, and text the tokenizer cannot read is kept rather than blanked) before the T2 `scene.js`, T4 `dashboard.js` (no-Node fallback) and T6 `audio_dsp.cpp` checks, and T1's `compare_digest` check looks at the parsed Python code, so a comment cannot flip a check.
+- **Measured from the task's own code (review the diff):** T2 frames come from the task's `render_pipeline.py` (stale `frames/` are deleted first); T4 fan-out p99 and extra load are the numbers the task's `simulate_fanout()` returns; T3/T5 timings and T4 SQL timing measure the task's functions in-process, and T4 index creation is not timed.
+- **Signed oracle results:** every Python oracle (T1 `repro_check.py`, the T3/T5 benchmarks, the T4 SQL measurement and fan-out call, the T5 harness verdict, the T6 media checks) runs in its own child process. The grader makes a fresh random token for each oracle run and sends it on the child's stdin only after the task module has been imported; the child signs the oracle's result with HMAC-SHA256 of that token, and the grader accepts only a result with a valid signature. This blocks a task module that prints a fake result at import and exits (for example with `os._exit(0)`), or prints a forged result line: the check fails with a `no result signed with this run's token` note. It does not block code that runs inside the oracle process after the import, such as the task's functions while the oracle calls them: that code can read the token from memory, monkeypatch the oracle or cache results across calls. The grader is not a sandbox; read the agent's diff before accepting a PASS.
+- **Robustness:** a fixture that hangs or cannot start fails only its own check, with a note (Node probe 20 s, Python children 60 s); child output is decoded as UTF-8 whatever the console code page.

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Snapshot & reset utility for perf-debug-bench A/B evaluations.
 
-- First run `--init` (or runs automatically if `_golden_baseline/` is missing) to freeze
-  the clean broken baseline into `_golden_baseline/`.
+- `_golden_baseline/` ships with the repository. Only on a clean checkout, `--init` freezes the
+  current task folders into `_golden_baseline/` (it never runs automatically: a reset without a
+  golden snapshot refuses with exit 2 instead of freezing possibly edited task folders).
 - Before each A/B trial (Without Skill vs With `perf-debug-engineering`), run:
     python reset_suite.py --task t1   (or `--all`)
   to restore the exact untouched baseline files.
@@ -40,9 +41,18 @@ def init_golden(force: bool = False) -> None:
     print(f"[OK] Frozen golden baseline for {len(TASKS)} tasks into {GOLDEN}")
 
 
-def reset_tasks(selected: list[str]) -> None:
-    if not GOLDEN.exists():
-        init_golden(force=False)
+def reset_tasks(selected: list[str]) -> int:
+    if not GOLDEN.is_dir():
+        print(
+            f"[ERROR] No golden snapshot at {GOLDEN}. Restore it from git (git checkout -- perf-debug-bench/_golden_baseline) "
+            "or run --init on a clean, unedited checkout; refusing to snapshot the current task folders.",
+            file=sys.stderr,
+        )
+        return 2
+    missing = [TASKS[k] for k in selected if not (GOLDEN / TASKS[k]).is_dir()]
+    if missing:
+        print(f"[ERROR] Golden snapshot has no {', '.join(missing)}; restore _golden_baseline/ from git.", file=sys.stderr)
+        return 2
     for key in selected:
         folder = TASKS[key]
         dst = ROOT / folder
@@ -51,6 +61,7 @@ def reset_tasks(selected: list[str]) -> None:
             shutil.rmtree(dst)
         shutil.copytree(src, dst, ignore=IGNORE)
         print(f"[RESET] Restored {folder} from golden baseline.")
+    return 0
 
 
 def main() -> int:
@@ -65,11 +76,9 @@ def main() -> int:
         init_golden(force=args.force)
         return 0
     if args.all:
-        reset_tasks(list(TASKS.keys()))
-        return 0
+        return reset_tasks(list(TASKS.keys()))
     if args.task:
-        reset_tasks([args.task])
-        return 0
+        return reset_tasks([args.task])
     parser.print_help()
     return 2
 

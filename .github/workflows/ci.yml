@@ -46,5 +46,11 @@ jobs:
       - name: Run probe unit tests
         run: python -X utf8 -B skills/perf-debug-engineering/scripts/test_probes.py
 
+      - name: Run probe audit regression tests
+        run: python -X utf8 -B skills/perf-debug-engineering/scripts/test_audit_regressions.py
+
+      - name: Run grader and reset regression tests
+        run: python -X utf8 -B tests/test_perf_debug_bench.py
+
       - name: Scan bundled probes for leak and perf anti-patterns
         run: python -X utf8 -B skills/perf-debug-engineering/scripts/leak_pattern_scan.py --fail-on-high skills/perf-debug-engineering/scripts
