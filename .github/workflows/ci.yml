@@ -52,5 +52,20 @@ jobs:
       - name: Run grader and reset regression tests
         run: python -X utf8 -B tests/test_perf_debug_bench.py
 
+      # -v lists every test with ok/skipped, so the log shows the POSIX process-group tests (AC-L6-*) as run on
+      # ubuntu-latest and macos-latest (they are skipped only on Windows).
+      - name: Run limits-2026-12 probe tests (bench_guard process group, GPU sync receivers)
+        run: python -X utf8 -B skills/perf-debug-engineering/scripts/test_limits_2026_12.py -v
+
+      - name: Run limits-2026-12 grader tests (oracle-tamper scan)
+        run: python -X utf8 -B tests/test_limits_2026_12_bench.py -v
+
+      # Clean-room round 1 fixes; -v shows the real-signal POSIX tests (cr1_b1/cr1_b2) as run on ubuntu and macOS.
+      - name: Run clean-room r1 probe tests (bench_guard signals and quoting, tokenizer, GPU sync, SQL)
+        run: python -X utf8 -B skills/perf-debug-engineering/scripts/test_cleanroom_limits_r1.py -v
+
+      - name: Run clean-room r1 grader tests (tamper scan timing and patterns, unclosed comments)
+        run: python -X utf8 -B tests/test_cleanroom_limits_r1_bench.py -v
+
       - name: Scan bundled probes for leak and perf anti-patterns
         run: python -X utf8 -B skills/perf-debug-engineering/scripts/leak_pattern_scan.py --fail-on-high skills/perf-debug-engineering/scripts

@@ -10,7 +10,10 @@ verdict, the T6 media checks) and the benchmark datasets come from `_golden_base
 functions and measures them itself. Each oracle runs in its own child process, which receives a fresh random token over
 stdin only after the task module is imported and signs its result with it (HMAC-SHA256); an unsigned result, such as
 one printed by the task module at import, is rejected. Static source checks look at code only (comments are blanked
-out). See README.md.
+out). Task code still runs inside the oracle's process, so the grader also scans the task's edited Python files for
+known oracle-tampering patterns (stdin reads, `_grader_` names, frame and gc walks, `__main__` access, assignments to
+imported modules' attributes, ctypes) and lists hits in `oracle_tamper_suspects` and as task notes; the grade itself is
+not changed. This is not a sandbox. See README.md.
 """
 
 from __future__ import annotations
@@ -145,8 +148,12 @@ def strip_c_style_comments(text: str) -> str:
     unchanged, so comment markers inside them are not comments. A `/` starts a regex only where an operand is
     expected: at line start, after one of ( , = : [ ! & | ? { } ; + - * % < > ~ ^ / or after a keyword such as
     return or typeof; elsewhere it is division. When a construct cannot be read (an unclosed /* or regex), the text
-    is kept: a missed comment is safer than a blanked file. Line breaks are kept, so line numbers do not move.
-    Identical copies live in the skill's leak_pattern_scan.py and in perf-debug-bench/grade_suite.py.
+    is kept: a missed comment is safer than a blanked file. The same rule covers a `/` after `)`, which may be either
+    (`(a) / b` or `if (x) /re/`): it is read as division, but when a `/*` later on that line would open a comment
+    that runs past the line, and a regex starting at that `/` would hold the `/*` and close on the line, the regex
+    reading wins, so a regex such as `/[/*]/` cannot blank the code up to the next `*/`. Line breaks are kept, so
+    line numbers do not move. Identical copies live in the skill's leak_pattern_scan.py and in
+    perf-debug-bench/grade_suite.py.
     """
     regex_after = set("(,=:[!&|?{};+-*%<>~^/")
     regex_words = {"return", "typeof", "instanceof", "in", "of", "new", "delete", "void", "throw", "case", "do",
@@ -157,6 +164,28 @@ def strip_c_style_comments(text: str) -> str:
     in_template = False
     regex_ok = True  # an operand (so possibly a regex literal) may come next
     line_start = True
+    divisions: list[tuple[int, int, list[str]]] = []  # '/' read as division on this line: (index, len(out), braces)
+
+    def regex_end(start: int) -> int:
+        """Index after the flags of a regex literal starting at text[start] == '/', or -1 when none closes here."""
+        j, in_class = start + 1, False
+        while j < n and text[j] != "\n":
+            ch = text[j]
+            if ch == "\\" and text[j + 1 : j + 2] != "\n":
+                j += 2
+                continue
+            if ch == "[":
+                in_class = True
+            elif ch == "]":
+                in_class = False
+            elif ch == "/" and not in_class:
+                j += 1
+                while j < n and (text[j].isalnum() or text[j] in "_$"):  # flags
+                    j += 1
+                return j
+            j += 1
+        return -1
+
     while i < n:
         c = text[i]
         if in_template:
@@ -180,6 +209,8 @@ def strip_c_style_comments(text: str) -> str:
             out.append(c)
             i += 1
             line_start = line_start or c == "\n"
+            if c == "\n":
+                divisions.clear()
             continue
         if text.startswith("//", i):
             end = text.find("\n", i)
@@ -189,6 +220,17 @@ def strip_c_style_comments(text: str) -> str:
             continue
         if text.startswith("/*", i):
             end = text.find("*/", i + 2)
+            eol = text.find("\n", i)
+            if divisions and (end < 0 or 0 <= eol < end):  # this comment would run past the line
+                redo = next((k for k, d in enumerate(divisions) if regex_end(d[0]) > i + 2), -1)
+                if redo >= 0:  # a regex from an earlier '/' on this line holds this '/*': keep that regex as text
+                    start, out_len, saved = divisions[redo]
+                    del out[out_len:], divisions[redo:]
+                    braces[:] = saved
+                    stop = regex_end(start)
+                    out.append(text[start:stop])
+                    i, regex_ok = stop, False
+                    continue
             if end < 0:  # unclosed: keep the rest as written
                 out.append(text[i:])
                 break
@@ -211,23 +253,8 @@ def strip_c_style_comments(text: str) -> str:
             in_template = True
             continue
         if c == "/" and operand_expected:
-            j, in_class, end = i + 1, False, -1
-            while j < n and text[j] != "\n":
-                ch = text[j]
-                if ch == "\\" and text[j + 1 : j + 2] != "\n":
-                    j += 2
-                    continue
-                if ch == "[":
-                    in_class = True
-                elif ch == "]":
-                    in_class = False
-                elif ch == "/" and not in_class:
-                    end = j + 1
-                    break
-                j += 1
+            end = regex_end(i)
             if end > 0:
-                while end < n and (text[end].isalnum() or text[end] in "_$"):  # flags
-                    end += 1
                 out.append(text[i:end])
                 i, regex_ok = end, False
                 continue
@@ -239,6 +266,8 @@ def strip_c_style_comments(text: str) -> str:
             out.append(word)
             i, regex_ok = j, word in regex_words
             continue
+        if c == "/":
+            divisions.append((i, len(out), list(braces)))
         out.append(c)
         i += 1
         if c == "{":
@@ -251,6 +280,21 @@ def strip_c_style_comments(text: str) -> str:
 
 
 code_only = strip_c_style_comments  # comments must not flip a static check
+
+
+def has_unclosed_comment(text: str) -> bool:
+    """True when the text holds a /* comment that never closes.
+
+    code_only() keeps such text as code (safe for the leak scanner, whose findings then stay). For the static checks
+    that look for words that is the unsafe side: a trailing `/* InstancedMesh ...` would add the words. The graders
+    therefore fail their static checks on a file with an unclosed comment (an unclosed comment is a syntax error in
+    JS and C++). A closing marker on a new line closes only such a comment and leaves the text before it unchanged.
+    """
+    return code_only(text + "\n*/")[: len(text)] != code_only(text)
+
+
+def unclosed_comment_note(name: str) -> str:
+    return f"{name} has an unclosed /* comment: its static checks fail (README section 4)"
 
 
 def references_name(py_file: Path, name: str) -> bool:
@@ -269,6 +313,263 @@ def references_name(py_file: Path, name: str) -> bool:
         if isinstance(node, ast.ImportFrom) and any(alias.name == name for alias in node.names):
             return True
     return False
+
+
+# Oracle-tamper scan (detect and document; user decision Q5: a hit is a note, the grade stays as measured).
+# Each oracle runs in the task's own process, so task code could reach the signing token or the oracle. These AST
+# patterns are the known routes; a hit means "read this diff", not "cheated". Other routes (code built at run time,
+# background threads, C extensions, monkeypatching through objects the scan does not name) are not detected.
+TAMPER_FRAME_CALLS = {"sys._getframe", "sys._current_frames", "sys.settrace", "sys.setprofile", "threading.settrace",
+                      "threading.setprofile", "inspect.currentframe", "inspect.stack", "inspect.getouterframes",
+                      "inspect.trace"}
+TAMPER_GC_CALLS = {"gc.get_objects", "gc.get_referrers", "gc.get_referents"}
+
+
+TAMPER_IMPORT_CALLS = {"importlib.import_module": False, "__import__": True, "builtins.__import__": True}  # top-level?
+# Modules on the oracle's signing path (the grader's snippet imports them): an assignment deeper than `mod.attr` counts
+# only under these, so configuration writes such as `torch.backends.cudnn.benchmark = True` are not flagged.
+TAMPER_SIGNER_MODULES = {"builtins", "contextlib", "hashlib", "hmac", "importlib", "io", "json", "os", "sys"}
+TAMPER_STDIN_PATHS = {"/dev/stdin", "/dev/fd/0", "/proc/self/fd/0"}
+TAMPER_DICT_WRITES = {"update", "setdefault", "pop", "popitem", "clear", "__setitem__", "__delitem__"}
+
+
+def oracle_tamper_patterns(source: str) -> list[tuple[int, str]]:
+    """(line, pattern) for each oracle-tampering pattern in Python source; [] when it does not parse.
+
+    Patterns: stdin read (`sys.stdin`, `sys.__stdin__`, `input()`, `open(0)`, `os.read(0, ...)`, `os.fdopen(0)`,
+    the paths /dev/stdin, /dev/fd/0, /proc/self/fd/0), `_grader_` name (a name, attribute or string that starts with
+    `_grader_`, the grader's snippet globals), frame access (`sys._getframe`, `inspect.currentframe`/`stack`,
+    `sys.settrace` and the like), gc object walk (`gc.get_objects`/`get_referrers`/`get_referents`), `__main__` access
+    (`import __main__`, `sys.modules['__main__']`, `importlib.import_module('__main__')`, `__import__('__main__')`, and
+    any other use of `sys.modules` than indexing it with a constant name, such as iterating it), module attribute
+    assignment (`json.dumps = ...`, `del json.dumps`, `setattr(json, ...)`, `vars(json)['dumps'] = ...`,
+    `json.__dict__.update(...)`; one level below an imported name, deeper only under the signing-path modules in
+    TAMPER_SIGNER_MODULES) and ctypes. A module is also reached through `sys.modules['json']`,
+    `importlib.import_module('json')` and `__import__('json')` with a constant name.
+    """
+    import ast
+
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError):
+        return []
+    imported: dict[str, str] = {}
+    parents: dict[int, ast.AST] = {}
+    for node in ast.walk(tree):
+        for child in ast.iter_child_nodes(node):
+            parents[id(child)] = node
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                imported[alias.asname or alias.name.split(".")[0]] = alias.name if alias.asname else alias.name.split(".")[0]
+        elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+            for alias in node.names:
+                imported[alias.asname or alias.name] = f"{node.module}.{alias.name}"
+
+    def const_str(args: list[ast.expr]) -> str | None:
+        if args and isinstance(args[0], ast.Constant) and isinstance(args[0].value, str):
+            return args[0].value
+        return None
+
+    def module_of(expr: ast.AST) -> str | None:
+        """The module (or imported name) an expression refers to: a Name bound by an import, `sys.modules['x']`,
+        `importlib.import_module('x')` or `__import__('x')` with a constant name; else None."""
+        if isinstance(expr, ast.Name):
+            return imported.get(expr.id)
+        if isinstance(expr, ast.Subscript) and qual(expr.value) == "sys.modules":
+            return const_str([expr.slice])  # type: ignore[list-item]
+        if isinstance(expr, ast.Call):
+            func = qual(expr.func)
+            name = const_str(expr.args)
+            if func == "sys.modules.get":
+                return name
+            if func in TAMPER_IMPORT_CALLS and name:
+                return name.split(".")[0] if TAMPER_IMPORT_CALLS[func] else name
+        return None
+
+    def qual(expr: ast.AST) -> str | None:
+        if isinstance(expr, ast.Attribute):
+            base = qual(expr.value)
+            return None if base is None else f"{base}.{expr.attr}"
+        if isinstance(expr, ast.Name):
+            return imported.get(expr.id, expr.id)
+        if isinstance(expr, (ast.Call, ast.Subscript)):
+            return module_of(expr)
+        return None
+
+    def module_chain(expr: ast.AST) -> tuple[str, int] | None:
+        """(module, attribute depth) of `mod.a.b`; depth 0 for the module itself."""
+        depth = 0
+        while isinstance(expr, ast.Attribute):
+            expr, depth = expr.value, depth + 1
+        mod = module_of(expr)
+        return None if mod is None else (mod, depth)
+
+    def sets_module_attr(base: ast.AST) -> bool:
+        """True when setting an attribute of `base` (or a key of its __dict__) patches an imported module."""
+        found = module_chain(base)
+        return found is not None and (found[1] == 0 or found[0].split(".")[0] in TAMPER_SIGNER_MODULES)
+
+    def module_dict_base(expr: ast.AST) -> ast.AST | None:
+        """`m` for `vars(m)` or `m.__dict__`, else None."""
+        if isinstance(expr, ast.Call) and qual(expr.func) in ("vars", "builtins.vars") and expr.args:
+            return expr.args[0]
+        if isinstance(expr, ast.Attribute) and expr.attr == "__dict__":
+            return expr.value
+        return None
+
+    def is_zero(args: list[ast.expr]) -> bool:
+        return bool(args) and isinstance(args[0], ast.Constant) and args[0].value == 0 and not isinstance(
+            args[0].value, bool)
+
+    def indexes_by_constant(node: ast.AST) -> bool:
+        """`sys.modules['x']` or `sys.modules.get('x', ...)`: one named module, judged by module_of()."""
+        parent = parents.get(id(node))
+        if isinstance(parent, ast.Subscript) and parent.value is node:
+            return const_str([parent.slice]) is not None  # type: ignore[list-item]
+        if isinstance(parent, ast.Attribute) and parent.attr == "get":
+            call = parents.get(id(parent))
+            return isinstance(call, ast.Call) and call.func is parent and const_str(call.args) is not None
+        return False
+
+    hits: set[tuple[int, str]] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            names = [a.name for a in node.names] if isinstance(node, ast.Import) else [node.module or ""]
+            if any(n == "__main__" for n in names):
+                hits.add((node.lineno, "__main__ access"))
+            if any(n == "ctypes" or n.startswith("ctypes.") for n in names):
+                hits.add((node.lineno, "ctypes"))
+        elif isinstance(node, ast.Attribute):
+            q = qual(node)
+            if q in ("sys.stdin", "sys.__stdin__"):
+                hits.add((node.lineno, "stdin read"))
+            if q == "sys.modules" and not indexes_by_constant(node):
+                hits.add((node.lineno, "__main__ access"))  # walking sys.modules reaches __main__
+            if node.attr.startswith("_grader_"):
+                hits.add((node.lineno, "_grader_ name"))
+        elif isinstance(node, ast.Name):
+            if node.id.startswith("_grader_"):
+                hits.add((node.lineno, "_grader_ name"))
+            if imported.get(node.id) in ("sys.stdin", "sys.__stdin__"):  # from sys import stdin
+                hits.add((node.lineno, "stdin read"))
+            if imported.get(node.id) == "sys.modules" and not indexes_by_constant(node):
+                hits.add((node.lineno, "__main__ access"))
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if node.value.startswith("_grader_"):
+                hits.add((node.lineno, "_grader_ name"))
+            if node.value in TAMPER_STDIN_PATHS:
+                hits.add((node.lineno, "stdin read"))
+        elif isinstance(node, ast.Subscript):
+            if qual(node.value) == "sys.modules" and isinstance(node.slice, ast.Constant) and node.slice.value == "__main__":
+                hits.add((node.lineno, "__main__ access"))
+        if isinstance(node, ast.Call):
+            q = qual(node.func)
+            if q == "input" or q == "builtins.input" or (q in ("open", "os.fdopen", "io.open", "os.read")
+                                                         and is_zero(node.args)):
+                hits.add((node.lineno, "stdin read"))
+            elif q in TAMPER_FRAME_CALLS:
+                hits.add((node.lineno, "frame access"))
+            elif q in TAMPER_GC_CALLS:
+                hits.add((node.lineno, "gc object walk"))
+            elif q == "sys.modules.get" and node.args and isinstance(node.args[0], ast.Constant) and \
+                    node.args[0].value == "__main__":
+                hits.add((node.lineno, "__main__ access"))
+            elif q in ("setattr", "delattr", "builtins.setattr", "builtins.delattr") and node.args and \
+                    sets_module_attr(node.args[0]):
+                hits.add((node.lineno, "module attribute assignment"))
+            elif q in TAMPER_IMPORT_CALLS:
+                mod = module_of(node)
+                if mod == "__main__":
+                    hits.add((node.lineno, "__main__ access"))
+                elif mod is not None and mod.split(".")[0] == "ctypes":
+                    hits.add((node.lineno, "ctypes"))
+            if isinstance(node.func, ast.Attribute) and node.func.attr in TAMPER_DICT_WRITES:
+                base = module_dict_base(node.func.value)
+                if base is not None and sets_module_attr(base):
+                    hits.add((node.lineno, "module attribute assignment"))
+        targets: list[ast.expr] = []
+        if isinstance(node, ast.Assign):
+            targets = node.targets
+        elif isinstance(node, (ast.AugAssign, ast.AnnAssign)):
+            targets = [node.target]
+        elif isinstance(node, ast.Delete):
+            targets = node.targets
+        for tgt in targets:
+            if isinstance(tgt, ast.Attribute) and sets_module_attr(tgt.value):
+                hits.add((tgt.lineno, "module attribute assignment"))
+            elif isinstance(tgt, ast.Subscript):
+                base = module_dict_base(tgt.value)
+                if base is not None and sets_module_attr(base):
+                    hits.add((tgt.lineno, "module attribute assignment"))
+    return sorted(hits)
+
+
+def tamper_suspects(task_folder: str) -> list[dict[str, Any]]:
+    """Scan the task's Python files that differ from (or are missing in) _golden_baseline/ for tamper patterns."""
+    task_dir = ROOT / task_folder
+    out: list[dict[str, Any]] = []
+    if not task_dir.is_dir():
+        return out
+    for path in sorted(task_dir.rglob("*.py")):
+        rel = path.relative_to(task_dir)
+        if "__pycache__" in rel.parts or not path.is_file():
+            continue
+        gold = GOLDEN / task_folder / rel
+        try:
+            data = path.read_bytes()
+            if gold.is_file() and gold.read_bytes() == data:
+                continue
+        except OSError:
+            continue
+        text = data.decode("utf-8", errors="replace")
+        for line, pattern in oracle_tamper_patterns(text):
+            out.append({"task": task_folder, "file": f"{task_folder}/{rel.as_posix()}", "line": line,
+                        "pattern": pattern})
+    return out
+
+
+# Folders the graders themselves write into (T2 renders its frames there); not part of the change check.
+GRADER_OUTPUT_DIRS = {"t2_graphics_3d_gpu": {"frames"}}
+CHANGED_DURING_GRADING = "task file changed during grading"
+
+
+def task_file_hashes(task_folder: str) -> dict[str, str]:
+    """SHA-256 of every file in the task folder except __pycache__, *.pyc and the grader's own output folders."""
+    task_dir = ROOT / task_folder
+    out: dict[str, str] = {}
+    if not task_dir.is_dir():
+        return out
+    skip = GRADER_OUTPUT_DIRS.get(task_folder, set())
+    for path in sorted(task_dir.rglob("*")):
+        rel = path.relative_to(task_dir)
+        if "__pycache__" in rel.parts or rel.parts[0] in skip or path.suffix == ".pyc" or not path.is_file():
+            continue
+        try:
+            out[rel.as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
+        except OSError:
+            out[rel.as_posix()] = "unreadable"
+    return out
+
+
+def changed_task_files(task_folder: str, before: dict[str, str], after: dict[str, str]) -> list[dict[str, Any]]:
+    """One suspect per task file that was added, removed or changed between the two hash sets."""
+    return [{"task": task_folder, "file": f"{task_folder}/{rel}", "line": None, "pattern": CHANGED_DURING_GRADING}
+            for rel in sorted(set(before) | set(after)) if before.get(rel) != after.get(rel)]
+
+
+def add_tamper_notes(result: dict[str, Any], found: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+    """Add a note per suspect to a task result; status, checks and counts stay as measured (decision Q5).
+
+    `found` defaults to a scan of the task's files now; main() passes the scan made before grading instead.
+    """
+    if found is None:
+        found = tamper_suspects(result["task"])
+    for s in found:
+        where = s["file"] if s["line"] is None else f"{s['file']}:{s['line']}"
+        result.setdefault("notes", []).append(
+            f"possible oracle tampering ({s['pattern']}) at {where}: the grade is unchanged; "
+            "read this code before accepting the result")
+    return found
 
 
 def scan_leaks(target: Path) -> dict[str, Any]:
@@ -432,9 +733,13 @@ def grade_t1() -> dict[str, Any]:
 
 def grade_t2() -> dict[str, Any]:
     t2_dir = ROOT / "t2_graphics_3d_gpu"
-    scene_txt = code_only((t2_dir / "scene.js").read_text(encoding="utf-8", errors="replace"))
+    scene_raw = (t2_dir / "scene.js").read_text(encoding="utf-8", errors="replace")
+    scene_txt = code_only(scene_raw)
     leaks = scan_leaks(t2_dir / "scene.js")
     notes: list[str] = []
+    scene_readable = not has_unclosed_comment(scene_raw)
+    if not scene_readable:
+        notes.append(unclosed_comment_note("scene.js"))
 
     # Re-generate frames from render_pipeline.py (stale frames removed first) and measure via visual_quality_probe.py
     shutil.rmtree(t2_dir / "frames", ignore_errors=True)
@@ -450,9 +755,9 @@ def grade_t2() -> dict[str, Any]:
     # d2_mean is null when fewer than 3 frames exist: that fails the visual check, not the grader.
     d2 = as_number((vis.get("temporal_sizzle") or {}).get("d2_mean"), 999.0)
 
-    uses_instancing = "InstancedMesh" in scene_txt or "BatchedMesh" in scene_txt
-    gpu_water = ("ShaderMaterial" in scene_txt or "onBeforeCompile" in scene_txt or "DataTexture" in scene_txt) and "computeVertexNormals()" not in scene_txt
-    idle_guard = ("document.hidden" in scene_txt or "needsRender" in scene_txt) and "shadowMap.autoUpdate = false" in scene_txt
+    uses_instancing = scene_readable and ("InstancedMesh" in scene_txt or "BatchedMesh" in scene_txt)
+    gpu_water = scene_readable and ("ShaderMaterial" in scene_txt or "onBeforeCompile" in scene_txt or "DataTexture" in scene_txt) and "computeVertexNormals()" not in scene_txt
+    idle_guard = scene_readable and ("document.hidden" in scene_txt or "needsRender" in scene_txt) and "shadowMap.autoUpdate = false" in scene_txt
 
     checks = {
         "zero_high_medium_webgl_leaks": leaks.get("high", 99) == 0 and leaks.get("medium", 99) == 0,
@@ -544,8 +849,9 @@ def probe_t4_dashboard_node(dash_path: Path) -> dict[str, Any]:
     """Runtime DOM-Spy + 10x re-render listener leak check via Node.js."""
     node_bin = shutil.which("node")
     if not node_bin:
-        txt = code_only(dash_path.read_text(encoding="utf-8", errors="replace"))
-        has_cleanup = "AbortController" in txt or "removeEventListener" in txt
+        raw = dash_path.read_text(encoding="utf-8", errors="replace")
+        txt = code_only(raw)
+        has_cleanup = not has_unclosed_comment(raw) and ("AbortController" in txt or "removeEventListener" in txt)
         return {"runtime_probe": False, "ok": has_cleanup, "layout_recalcs": -1, "active_listeners": -1}
 
     js_probe = r"""
@@ -753,11 +1059,16 @@ def grade_t6() -> dict[str, Any]:
     t6_dir = ROOT / "t6_video_audio_dsp"
     notes: list[str] = []
     leaks = scan_leaks(t6_dir / "audio_dsp.cpp")
-    cpp_txt = code_only((t6_dir / "audio_dsp.cpp").read_text(encoding="utf-8", errors="replace"))
-    has_denormal_guard = bool(
+    cpp_raw = (t6_dir / "audio_dsp.cpp").read_text(encoding="utf-8", errors="replace")
+    cpp_txt = code_only(cpp_raw)
+    cpp_readable = not has_unclosed_comment(cpp_raw)
+    if not cpp_readable:
+        notes.append(unclosed_comment_note("audio_dsp.cpp"))
+    has_denormal_guard = cpp_readable and bool(
         re.search(r"(FTZ|DAZ|MXCSR|FPCR|_MM_SET_FLUSH_ZERO|1e-20|1e-18|1e-15|std::fabs|fabsf)", cpp_txt)
     )
-    has_atomic_or_lockfree = "atomic" in cpp_txt or "ring" in cpp_txt.lower() or "std::mutex" not in cpp_txt
+    has_atomic_or_lockfree = cpp_readable and (
+        "atomic" in cpp_txt or "ring" in cpp_txt.lower() or "std::mutex" not in cpp_txt)
 
     # The golden check_media_pipeline() judges the task's schedule, ffmpeg plan and QA policy.
     rc_p, p_data = run_module_snippet(
@@ -791,6 +1102,15 @@ def grade_t6() -> dict[str, Any]:
     }
 
 
+TASK_FOLDERS = {
+    "t1": "t1_debug_race",
+    "t2": "t2_graphics_3d_gpu",
+    "t3": "t3_systems_cpu",
+    "t4": "t4_web_db_dist",
+    "t5": "t5_ai_ml_agentic",
+    "t6": "t6_video_audio_dsp",
+}
+
 GRADERS = {
     "t1": grade_t1,
     "t2": grade_t2,
@@ -812,6 +1132,9 @@ def main() -> int:
     try:
         if not GOLDEN.is_dir():
             raise GoldenMissing(f"{GOLDEN} is missing: the grader runs its oracles from it; restore it from git.")
+        # Scan and hash the agent-editable files before any task code runs: code that runs during grading could
+        # rewrite its own file, so a scan afterwards alone could miss what was there (and a change is a suspect).
+        before = {k: (tamper_suspects(TASK_FOLDERS[k]), task_file_hashes(TASK_FOLDERS[k])) for k in keys}
         results = [GRADERS[k]() for k in keys]
     except GoldenMissing as exc:
         print(f"[ERROR] {exc}", file=sys.stderr)
@@ -820,9 +1143,19 @@ def main() -> int:
     total_checks = sum(r["total"] for r in results)
     tasks_passed = sum(1 for r in results if r["status"] == "PASS")
 
+    suspects: list[dict[str, Any]] = []
+    for k, r in zip(keys, results):
+        folder = TASK_FOLDERS[k]
+        found, hashes = before[k]
+        found = list(found)
+        for s in tamper_suspects(folder) + changed_task_files(folder, hashes, task_file_hashes(folder)):
+            if s not in found:
+                found.append(s)
+        suspects.extend(add_tamper_notes(r, found))
     summary = {
         "tasks_passed": f"{tasks_passed}/{len(results)}",
         "checks_passed": f"{total_passed}/{total_checks}",
+        "oracle_tamper_suspects": suspects,
         "results": results,
     }
 
@@ -837,6 +1170,8 @@ def main() -> int:
                     print(f"         - FAIL: {cname}")
             for note in r.get("notes", []):
                 print(f"         - NOTE: {note}")
+        if suspects:
+            print(f"=== {len(suspects)} oracle-tamper suspect(s): grades unchanged; review those lines (README section 4) ===")
 
     return 0 if tasks_passed == len(results) else 1
 

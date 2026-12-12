@@ -4,9 +4,16 @@
 Zero-dependency Python 3.10+ scanner covering:
 - WebGL / Three.js GPU allocations without .dispose() or webglcontextlost handler
 - Browser Forced Synchronous Layout (read-after-write in loops) & leaked listeners/timers
-- GPU benchmarking traps (PyTorch timing without cuda.Event / L2 flush, ORT without IoBinding)
+- GPU benchmarking traps (PyTorch timing without cuda.Event / L2 flush, ORT without IoBinding). A `.synchronize()`
+  counts as a CUDA sync unless the file proves its receiver is not CUDA: torch.mps/torch.xpu, an instance of a class
+  defined in the file (without a decorator, metaclass, `__getattr__`/`__getattribute__` or class-body `synchronize =`
+  alias, any of which makes it unknown), a threading/asyncio/multiprocessing/queue/concurrent.futures object, or a
+  `.synchronize` replaced by a lambda or local function in the same scope. Receivers whose type the file does not show
+  (parameters, `self` attributes, results of unknown calls) still count as syncs, so such a timing can be missed
+  (false negative).
 - Real-time Audio DSP callback violations (malloc/new/mutex/printf inside audio callbacks)
-- SQL / ORM N+1 query loops (for/while loops and comprehensions)
+- SQL / ORM N+1 query loops (for/while loops and comprehensions); fetchone/fetchmany/fetchall count when handed SQL
+  text in the call or a module-level SQL constant
 
 JavaScript/TypeScript/HTML rules run on the text with // and /* */ comments blanked out, so comments neither trigger
 nor suppress a finding; string, template and regex literals are kept, and text the tokenizer cannot read is kept rather
@@ -60,8 +67,12 @@ def strip_c_style_comments(text: str) -> str:
     unchanged, so comment markers inside them are not comments. A `/` starts a regex only where an operand is
     expected: at line start, after one of ( , = : [ ! & | ? { } ; + - * % < > ~ ^ / or after a keyword such as
     return or typeof; elsewhere it is division. When a construct cannot be read (an unclosed /* or regex), the text
-    is kept: a missed comment is safer than a blanked file. Line breaks are kept, so line numbers do not move.
-    Identical copies live in the skill's leak_pattern_scan.py and in perf-debug-bench/grade_suite.py.
+    is kept: a missed comment is safer than a blanked file. The same rule covers a `/` after `)`, which may be either
+    (`(a) / b` or `if (x) /re/`): it is read as division, but when a `/*` later on that line would open a comment
+    that runs past the line, and a regex starting at that `/` would hold the `/*` and close on the line, the regex
+    reading wins, so a regex such as `/[/*]/` cannot blank the code up to the next `*/`. Line breaks are kept, so
+    line numbers do not move. Identical copies live in the skill's leak_pattern_scan.py and in
+    perf-debug-bench/grade_suite.py.
     """
     regex_after = set("(,=:[!&|?{};+-*%<>~^/")
     regex_words = {"return", "typeof", "instanceof", "in", "of", "new", "delete", "void", "throw", "case", "do",
@@ -72,6 +83,28 @@ def strip_c_style_comments(text: str) -> str:
     in_template = False
     regex_ok = True  # an operand (so possibly a regex literal) may come next
     line_start = True
+    divisions: list[tuple[int, int, list[str]]] = []  # '/' read as division on this line: (index, len(out), braces)
+
+    def regex_end(start: int) -> int:
+        """Index after the flags of a regex literal starting at text[start] == '/', or -1 when none closes here."""
+        j, in_class = start + 1, False
+        while j < n and text[j] != "\n":
+            ch = text[j]
+            if ch == "\\" and text[j + 1 : j + 2] != "\n":
+                j += 2
+                continue
+            if ch == "[":
+                in_class = True
+            elif ch == "]":
+                in_class = False
+            elif ch == "/" and not in_class:
+                j += 1
+                while j < n and (text[j].isalnum() or text[j] in "_$"):  # flags
+                    j += 1
+                return j
+            j += 1
+        return -1
+
     while i < n:
         c = text[i]
         if in_template:
@@ -95,6 +128,8 @@ def strip_c_style_comments(text: str) -> str:
             out.append(c)
             i += 1
             line_start = line_start or c == "\n"
+            if c == "\n":
+                divisions.clear()
             continue
         if text.startswith("//", i):
             end = text.find("\n", i)
@@ -104,6 +139,17 @@ def strip_c_style_comments(text: str) -> str:
             continue
         if text.startswith("/*", i):
             end = text.find("*/", i + 2)
+            eol = text.find("\n", i)
+            if divisions and (end < 0 or 0 <= eol < end):  # this comment would run past the line
+                redo = next((k for k, d in enumerate(divisions) if regex_end(d[0]) > i + 2), -1)
+                if redo >= 0:  # a regex from an earlier '/' on this line holds this '/*': keep that regex as text
+                    start, out_len, saved = divisions[redo]
+                    del out[out_len:], divisions[redo:]
+                    braces[:] = saved
+                    stop = regex_end(start)
+                    out.append(text[start:stop])
+                    i, regex_ok = stop, False
+                    continue
             if end < 0:  # unclosed: keep the rest as written
                 out.append(text[i:])
                 break
@@ -126,23 +172,8 @@ def strip_c_style_comments(text: str) -> str:
             in_template = True
             continue
         if c == "/" and operand_expected:
-            j, in_class, end = i + 1, False, -1
-            while j < n and text[j] != "\n":
-                ch = text[j]
-                if ch == "\\" and text[j + 1 : j + 2] != "\n":
-                    j += 2
-                    continue
-                if ch == "[":
-                    in_class = True
-                elif ch == "]":
-                    in_class = False
-                elif ch == "/" and not in_class:
-                    end = j + 1
-                    break
-                j += 1
+            end = regex_end(i)
             if end > 0:
-                while end < n and (text[end].isalnum() or text[end] in "_$"):  # flags
-                    end += 1
                 out.append(text[i:end])
                 i, regex_ok = end, False
                 continue
@@ -154,6 +185,8 @@ def strip_c_style_comments(text: str) -> str:
             out.append(word)
             i, regex_ok = j, word in regex_words
             continue
+        if c == "/":
+            divisions.append((i, len(out), list(braces)))
         out.append(c)
         i += 1
         if c == "{":
@@ -244,6 +277,194 @@ def _on_cuda_chain(expr: ast.AST, cuda_modules: frozenset[str] = frozenset()) ->
     return False
 
 
+# GPU-BENCH-01: a `.synchronize()` call clears the finding unless the file proves its receiver is not a CUDA object.
+NON_CUDA_SYNC_DEVICES = ("torch.mps", "torch.xpu")  # torch.mps.synchronize() waits for the MPS device, not CUDA
+NON_CUDA_FACTORY_MODULES = ("threading", "asyncio", "multiprocessing", "queue", "concurrent.futures")
+_RESOLVE_DEPTH = 4
+
+
+def _under(qual: str | None, prefixes: tuple[str, ...]) -> bool:
+    return qual is not None and any(qual == p or qual.startswith(p + ".") for p in prefixes)
+
+
+def _scopes(tree: ast.AST) -> dict[int, int]:
+    """id(node) -> id of its scope: the innermost function, lambda or class around it (the module otherwise).
+
+    A method's body belongs to its class, so `self.x` in two methods of one class shares a scope; `self.x` in two
+    classes does not.
+    """
+    scopes: dict[int, int] = {}
+    stack: list[tuple[ast.AST, int]] = [(tree, id(tree))]
+    while stack:
+        node, scope = stack.pop()
+        for child in ast.iter_child_nodes(node):
+            scopes[id(child)] = scope
+            if isinstance(child, ast.ClassDef):
+                inner = id(child)
+            elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                inner = scope if isinstance(node, ast.ClassDef) else id(child)
+            else:
+                inner = scope
+            stack.append((child, inner))
+    return scopes
+
+
+class _SyncReceivers:
+    """Classify the receiver of `<recv>.synchronize()` as "cuda", "noncuda" or "unknown" from the file alone.
+
+    Non-CUDA needs a proof in the same file: a chain through torch.mps/torch.xpu; a name whose every binding is a
+    call into threading/asyncio/multiprocessing/queue/concurrent.futures or an instance of a local class (one that
+    defines an undecorated synchronize() itself or has only such bases); or a receiver whose `.synchronize` is
+    assigned only lambdas or local functions in the same scope (function, or class for `self` in its methods).
+    A local class with a decorator, a metaclass, `__getattr__`/`__getattribute__` or a class-body assignment to
+    `synchronize` is unknown: those can forward to a CUDA object. Everything else (parameters, `self` attributes,
+    results of unknown calls, undefined names) is unknown, and unknown clears the finding, as before: the type of such
+    a receiver cannot be known statically.
+    """
+
+    def __init__(self, tree: ast.AST, cuda_modules: frozenset[str]) -> None:
+        self.cuda_modules = cuda_modules
+        self.imports: dict[str, str] = {}
+        self.values: dict[str, list[ast.expr]] = {}
+        self.opaque: set[str] = set()  # bound in a way whose value is not read (parameter, loop, with, unpacking)
+        self.classes: dict[str, ast.ClassDef] = {}
+        self.functions: set[str] = set()
+        patched: dict[tuple[int | None, str], list[ast.expr]] = {}
+        simple_targets: set[int] = set()
+        self.scopes = _scopes(tree)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    local = alias.asname or alias.name.split(".")[0]
+                    self.imports[local] = alias.name if alias.asname else local
+                    self.opaque.add(local)
+            elif isinstance(node, ast.ImportFrom):
+                for alias in node.names:
+                    local = alias.asname or alias.name
+                    self.imports[local] = f"{node.module}.{alias.name}" if node.module and not node.level else "?"
+                    self.opaque.add(local)
+            elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                value = node.value
+                if value is None:
+                    continue
+                for tgt in targets:
+                    if isinstance(tgt, ast.Name):
+                        self.values.setdefault(tgt.id, []).append(value)
+                        simple_targets.add(id(tgt))
+                    elif isinstance(tgt, ast.Attribute) and tgt.attr == "synchronize":
+                        patched.setdefault((self.scopes.get(id(tgt)), ast.dump(tgt.value)), []).append(value)
+            elif isinstance(node, ast.ClassDef):
+                self.classes[node.name] = node
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                self.functions.add(node.name)
+                self.opaque.add(node.name)
+            elif isinstance(node, ast.arg):
+                self.opaque.add(node.arg)
+            elif isinstance(node, ast.ExceptHandler) and node.name:
+                self.opaque.add(node.name)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)) and id(node) not in simple_targets:
+                self.opaque.add(node.id)
+        for name in list(self.classes):
+            if name in self.opaque or name in self.values:
+                del self.classes[name]  # rebound elsewhere: not provably the local class
+        self.patched = {
+            recv for recv, vals in patched.items()
+            if all(isinstance(v, ast.Lambda) or (isinstance(v, ast.Name) and v.id in self.functions) for v in vals)
+        }
+
+    def qual(self, expr: ast.AST) -> str | None:
+        """Dotted name of a Name/Attribute chain through imports (`th.Barrier` -> `threading.Barrier`)."""
+        if isinstance(expr, ast.Attribute):
+            base = self.qual(expr.value)
+            return None if base is None else f"{base}.{expr.attr}"
+        if isinstance(expr, ast.Name):
+            if expr.id in self.imports:
+                return None if expr.id in self.values else self.imports[expr.id]
+            if expr.id in self.values or expr.id in self.opaque or expr.id in self.classes:
+                return None
+            return expr.id  # an unbound global such as `torch` used without an import
+        return None
+
+    def _on_device_chain(self, expr: ast.AST) -> bool:
+        node = expr
+        while True:
+            if isinstance(node, (ast.Attribute, ast.Name)) and _under(self.qual(node), NON_CUDA_SYNC_DEVICES):
+                return True
+            if isinstance(node, ast.Attribute):
+                node = node.value
+            elif isinstance(node, ast.Call):
+                node = node.func
+            elif isinstance(node, ast.Subscript):
+                node = node.value
+            else:
+                return False
+
+    def kind(self, expr: ast.AST, depth: int = 0) -> str:
+        if depth > _RESOLVE_DEPTH:
+            return "unknown"
+        if _on_cuda_chain(expr, self.cuda_modules):
+            return "cuda"
+        if self._on_device_chain(expr):
+            return "noncuda"
+        if isinstance(expr, ast.Call):
+            if isinstance(expr.func, ast.Name) and expr.func.id in self.classes:
+                return self._class_kind(self.classes[expr.func.id], depth + 1)
+            if _under(self.qual(expr.func), NON_CUDA_FACTORY_MODULES):
+                return "noncuda"
+            return "unknown"
+        if isinstance(expr, ast.Name):
+            if expr.id in self.opaque or expr.id not in self.values:
+                return "unknown"
+            kinds = {self.kind(v, depth + 1) for v in self.values[expr.id]}
+            if "cuda" in kinds:
+                return "cuda"
+            return "noncuda" if kinds == {"noncuda"} else "unknown"
+        return "unknown"
+
+    def _class_kind(self, cls: ast.ClassDef, depth: int) -> str:
+        if depth > _RESOLVE_DEPTH:
+            return "unknown"
+        for base in cls.bases:
+            if _on_cuda_chain(base, self.cuda_modules):
+                return "cuda"  # a subclass of a CUDA stream or event
+        methods: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
+        assigned: set[str] = set()
+        for stmt in cls.body:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                methods[stmt.name] = stmt
+            elif isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+                for tgt in stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]:
+                    if isinstance(tgt, ast.Name):
+                        assigned.add(tgt.id)
+        if cls.decorator_list or cls.keywords or "synchronize" in assigned or "__getattribute__" in methods:
+            return "unknown"  # a decorator, metaclass, alias or attribute hook can make synchronize() a CUDA sync
+        own_sync = methods.get("synchronize")
+        if own_sync is not None:
+            # its own body is in this file; a CUDA sync inside it is found on its own (a decorator could replace it)
+            return "unknown" if own_sync.decorator_list else "noncuda"
+        if "__getattr__" in methods:
+            return "unknown"  # may forward synchronize() to a wrapped CUDA stream
+        kinds = set()
+        for base in cls.bases:
+            if isinstance(base, ast.Name) and base.id == "object":
+                continue
+            if isinstance(base, ast.Name) and base.id in self.classes:
+                kinds.add(self._class_kind(self.classes[base.id], depth + 1))
+            elif _under(self.qual(base), NON_CUDA_FACTORY_MODULES):
+                kinds.add("noncuda")
+            else:
+                kinds.add("unknown")
+        return "noncuda" if kinds <= {"noncuda"} else ("cuda" if "cuda" in kinds else "unknown")
+
+    def clears_gpu_timing(self, recv: ast.AST) -> bool:
+        """True unless the receiver is provably not a CUDA object."""
+        if (self.scopes.get(id(recv)), ast.dump(recv)) in self.patched:
+            return False
+        return self.kind(recv) != "noncuda"
+
+
 def _is_sql_text(node: ast.AST) -> bool:
     """A string literal, f-string or string concatenation: SQL handed to a call."""
     if isinstance(node, ast.Constant):
@@ -255,21 +476,38 @@ def _is_sql_text(node: ast.AST) -> bool:
     return False
 
 
-def _is_query_call(node: ast.AST) -> bool:
+def _module_sql_names(tree: ast.AST) -> frozenset[str]:
+    """Module-level names bound to SQL text (`SQL = "SELECT ..."`), and to nothing else at module level."""
+    text_names: set[str] = set()
+    other_names: set[str] = set()
+    for stmt in getattr(tree, "body", []):
+        if isinstance(stmt, (ast.Assign, ast.AnnAssign)) and stmt.value is not None:
+            for tgt in stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]:
+                if isinstance(tgt, ast.Name):
+                    (text_names if _is_sql_text(stmt.value) else other_names).add(tgt.id)
+    return frozenset(text_names - other_names)
+
+
+def _is_query_call(node: ast.AST, sql_names: frozenset[str] = frozenset()) -> bool:
     if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)):
         return False
     if node.func.attr in SQL_QUERY_ATTRS:
         return True
-    return node.func.attr in SQL_FETCH_ATTRS and bool(node.args) and _is_sql_text(node.args[0])
+    if node.func.attr not in SQL_FETCH_ATTRS or not node.args:
+        return False
+    first = node.args[0]
+    return _is_sql_text(first) or (isinstance(first, ast.Name) and first.id in sql_names)
 
 
 def _nplus1_loop_lines(tree: ast.AST) -> list[int]:
     """Lines of the innermost loop/comprehension around each per-iteration query call (one entry per loop).
 
     A for-loop iterable, a for/while else-branch, a while test and the first iterable of a comprehension run once
-    per loop (or are the row walk itself), so queries there are not per-row queries.
+    per loop (or are the row walk itself), so queries there are not per-row queries. A fetchone/fetchmany/fetchall
+    call counts as a query when handed SQL text, written in the call or as a module-level SQL constant.
     """
     hits: list[int] = []
+    sql_names = _module_sql_names(tree)
 
     def visit(node: ast.AST, loop_ln: int | None) -> None:
         if isinstance(node, (ast.For, ast.AsyncFor)):
@@ -299,7 +537,7 @@ def _nplus1_loop_lines(tree: ast.AST) -> list[int]:
             for part in ((node.key, node.value) if isinstance(node, ast.DictComp) else (node.elt,)):
                 visit(part, inner)
             return
-        if loop_ln is not None and loop_ln not in hits and _is_query_call(node):
+        if loop_ln is not None and loop_ln not in hits and _is_query_call(node, sql_names):
             hits.append(loop_ln)
         for child in ast.iter_child_nodes(node):
             visit(child, loop_ln)
@@ -425,6 +663,8 @@ def scan_file(path: Path, unparsed: list[str] | None = None) -> list[dict[str, A
                 )
             )
 
+            receivers = _SyncReceivers(tree, cuda_modules)
+
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
                     for alias in node.names:
@@ -456,9 +696,10 @@ def scan_file(path: Path, unparsed: list[str] | None = None) -> list[dict[str, A
                 elif isinstance(node, ast.Call):
                     if isinstance(node.func, ast.Attribute):
                         if node.func.attr == "synchronize":
-                            # Any .synchronize() call counts (streams, events, aliased modules): the rule would rather
-                            # miss an unsynchronized timing than flag a synchronized one.
-                            has_cuda_sync_or_event = True
+                            # A .synchronize() call counts (streams, events, aliased modules, unknown receivers)
+                            # unless this file proves the receiver is not a CUDA object (see _SyncReceivers).
+                            if receivers.clears_gpu_timing(node.func.value):
+                                has_cuda_sync_or_event = True
                         elif node.func.attr == "run" and ort_run_line is None:
                             ort_run_line = getattr(node, "lineno", 1)
                         elif node.func.attr == "io_binding":
