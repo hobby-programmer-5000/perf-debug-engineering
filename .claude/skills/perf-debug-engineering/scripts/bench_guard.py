@@ -14,10 +14,25 @@ Commands run without a shell. On POSIX the string is split with shlex (POSIX rul
 passed to CreateProcess unchanged, so the child parses the same argv it would get from a shell; only the first token is
 resolved through PATH/PATHEXT, which lets `.cmd`/`.bat` shims such as npm and npx run (Windows starts those through
 cmd.exe, which interprets `%VAR%`, `&` and `^` in their arguments). Exception: a Windows command that contains single
-quotes and no double quotes (`python -c 'print(1)'`) is split with shlex POSIX quoting, backslashes kept as written,
-and rebuilt with Windows quoting, so it runs as in a POSIX shell; if its quotes do not balance it is passed unchanged.
+quotes, whose double quotes (if any) all sit inside single-quoted spans (`python -c 'print("x")'`), is split with
+shlex POSIX quoting, backslashes kept as written, and rebuilt with Windows quoting, so it runs as in a POSIX shell; if
+its single quotes do not balance, or a double quote stands outside them, it is passed unchanged.
 A leading `python`/`python3` token is replaced by the running interpreter on every platform. On Windows a timeout
 kills the whole process tree (`taskkill /T /F`), so `--timeout` also bounds shims whose children hold the output pipes.
+On Linux/macOS each command starts in a new session (`start_new_session=True`), so it leads its own process group; a
+timeout, or an exception while waiting, sends SIGKILL to that whole group (`os.killpg`) before the leader is reaped,
+so a shell's background child cannot outlive the run. Because the command is in its own session, a terminal Ctrl-C or
+a supervisor that signals bench_guard's process group (GNU `timeout`, a CI cancel) reaches only bench_guard; so while
+a command runs, bench_guard catches SIGINT, SIGTERM and SIGHUP (signals not set to be ignored, main thread only). The
+handler kills the command's group at once, before anything can reap the leader (Popen.communicate() would otherwise
+reap an exited leader on Ctrl-C, and the group kill would be skipped), then bench_guard reaps, closes the pipes,
+restores the previous handlers and ends as that signal would have ended it: SIGINT raises KeyboardInterrupt, SIGTERM
+and SIGHUP are sent again with their previous disposition (normally ending the process with the signal's status).
+Limits: SIGKILL to bench_guard cannot be caught, so the command's group then survives it. A descendant that starts
+its own session or group (`setsid`, `setpgid`) leaves the group and survives; when it holds an output pipe, the wait
+for the pipes is cut after 5 s and the error says so. Processes that a successful run leaves behind are not killed (the
+group ID may already be reused). A command that needs a controlling terminal (reads /dev/tty) fails, because the new
+session has none. On Windows the signal handling is unchanged (no handler; Ctrl-C does not run taskkill).
 """
 
 from __future__ import annotations
@@ -30,9 +45,11 @@ import os
 import random
 import shlex
 import shutil
+import signal
 import statistics
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -98,9 +115,24 @@ def _split_first_token(cmd: str) -> tuple[str, str]:
     return first, s[len(first) :]
 
 
+def _double_quote_outside_single_quotes(cmd: str) -> bool:
+    """True when a `"` stands outside every single-quoted span (or a single quote is left open)."""
+    in_single = False
+    for ch in cmd:
+        if ch == "'":
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            return True
+    return in_single
+
+
 def _split_single_quoted(cmd: str) -> list[str] | None:
-    """POSIX-quote split of a Windows command written with single quotes only; None when that rule does not apply."""
-    if "'" not in cmd or '"' in cmd:
+    """POSIX-quote split of a Windows command written with single quotes; None when that rule does not apply.
+
+    Double quotes are allowed only inside single-quoted spans (`python -c 'print("x")'`), where POSIX keeps them as
+    text; a double quote outside them is Windows quoting, and such a line is passed unchanged.
+    """
+    if "'" not in cmd or _double_quote_outside_single_quotes(cmd):
         return None
     lex = shlex.shlex(cmd, posix=True)
     lex.whitespace_split = True
@@ -134,8 +166,17 @@ def build_command(cmd: str) -> str | list[str]:
     return argv
 
 
+def _popen_kwargs() -> dict[str, Any]:
+    """On POSIX the child calls setsid() before exec, so it leads a new process group that _kill_tree can kill."""
+    return {} if os.name == "nt" else {"start_new_session": True}
+
+
 def _kill_tree(proc: subprocess.Popen[str]) -> None:
-    """Kill proc and, on Windows, every process it started (a .cmd shim's child keeps the output pipes open)."""
+    """Kill proc and every process it started that stayed in its tree (Windows) or process group (POSIX).
+
+    On POSIX the group is killed only while the leader is not yet reaped (returncode None): a live or zombie leader
+    keeps the group ID taken, so the signal cannot reach an unrelated group that reused the number.
+    """
     if os.name == "nt":
         taskkill = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "taskkill.exe"
         try:
@@ -143,7 +184,108 @@ def _kill_tree(proc: subprocess.Popen[str]) -> None:
                            check=False)
         except (OSError, subprocess.TimeoutExpired):
             pass
+    elif proc.returncode is None:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
     proc.kill()
+
+
+STOP_SIGNALS = ("SIGINT", "SIGTERM", "SIGHUP")
+
+
+class _StopSignal(BaseException):
+    """Raised by the POSIX signal handler after it killed the command's group; carries the signal and old handler."""
+
+    def __init__(self, signum: int, previous: Any) -> None:
+        super().__init__(signum)
+        self.signum = signum
+        self.previous = previous
+
+
+class _KillGroupOnStopSignals:
+    """While a POSIX command runs, SIGINT/SIGTERM/SIGHUP to bench_guard first kill the command's process group.
+
+    The handler sends SIGKILL to the group itself, at once, so no code can reap the leader before the group is
+    signalled (Popen.communicate() reaps an exited leader on KeyboardInterrupt, after which _kill_tree skips killpg).
+    It then raises _StopSignal, which communicate() does not catch. Signals set to be ignored, handlers installed
+    outside Python, other threads and Windows are left alone. restore() puts the previous handlers back; it is safe
+    to call more than once.
+    """
+
+    def __init__(self, proc: subprocess.Popen[str]) -> None:
+        self.proc = proc
+        self.saved: dict[int, Any] = {}
+        self.installed: list[int] = []
+
+    def _handler(self, signum: int, frame: Any) -> None:
+        if self.proc.returncode is None:  # the leader is not reaped, so the group ID is still this group's
+            try:
+                os.killpg(self.proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+        raise _StopSignal(signum, self.saved.get(signum))
+
+    def __enter__(self) -> "_KillGroupOnStopSignals":
+        if os.name == "nt" or threading.current_thread() is not threading.main_thread():
+            return self
+        try:
+            for name in STOP_SIGNALS:
+                signum = getattr(signal, name, None)
+                if signum is None:
+                    continue
+                previous = signal.getsignal(signum)
+                if previous is None or previous == signal.SIG_IGN:
+                    continue  # ignored (nohup, background job) or set outside Python: keep it as it is
+                self.saved[signum] = previous
+                signal.signal(signum, self._handler)
+                self.installed.append(signum)
+        except BaseException:
+            self.restore()
+            raise
+        return self
+
+    def __exit__(self, *exc_info: Any) -> None:
+        self.restore()
+
+    def restore(self) -> None:
+        while self.installed:
+            signum = self.installed[-1]
+            signal.signal(signum, self.saved[signum])
+            self.installed.pop()
+
+
+def _end_as_signal(stop: _StopSignal) -> None:
+    """After cleanup, end the way the signal would have ended bench_guard without the temporary handler."""
+    previous = stop.previous
+    if previous is signal.default_int_handler:
+        raise KeyboardInterrupt from None
+    if previous == signal.SIG_DFL:
+        os.kill(os.getpid(), stop.signum)  # default action: the process ends with this signal's status
+    elif callable(previous):
+        previous(stop.signum, None)
+    raise RuntimeError(f"Command stopped: bench_guard received signal {stop.signum}")
+
+
+def _drain_after_kill(proc: subprocess.Popen[str]) -> bool:
+    """Wait up to 5 s for the output pipes to close; False when a process outside the tree/group still holds one."""
+    try:
+        proc.communicate(timeout=5)
+        return True
+    except subprocess.TimeoutExpired:
+        if os.name != "nt":
+            for pipe in (proc.stdout, proc.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+        return False
 
 
 def run_once(cmd: str, timeout_s: float) -> tuple[float, str]:
@@ -159,18 +301,41 @@ def run_once(cmd: str, timeout_s: float) -> tuple[float, str]:
             text=True,
             encoding="utf-8",
             errors="replace",
+            **_popen_kwargs(),
         )
     except OSError as exc:
         raise RuntimeError(f"Command could not be started ({exc}): {cmd}") from exc
+    stop_guard = _KillGroupOnStopSignals(proc)
     try:
-        stdout, stderr = proc.communicate(timeout=timeout_s)
+        with stop_guard:
+            stdout, stderr = proc.communicate(timeout=timeout_s)
     except subprocess.TimeoutExpired as exc:
         _kill_tree(proc)
-        try:
-            proc.communicate(timeout=5)
-        except subprocess.TimeoutExpired:
-            pass  # a process outside the tree still holds a pipe; give up on its output
-        raise RuntimeError(f"Command timed out after {timeout_s:g} s: {cmd}") from exc
+        drained = _drain_after_kill(proc)
+        msg = f"Command timed out after {timeout_s:g} s: {cmd}"
+        if not drained and os.name != "nt":
+            msg += ("\nA process outside the command's process group (one that started its own session or group) "
+                    "still held an output pipe 5 s after the group was killed; it was not killed and may still run.")
+        raise RuntimeError(msg) from exc
+    except BaseException as exc:
+        # A stop signal, Ctrl-C (KeyboardInterrupt) or any other error while waiting: do not leave the benchmark
+        # running. A stop signal's handler has already killed the group before the leader could be reaped.
+        if os.name != "nt":
+            _kill_tree(proc)
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+            for pipe in (proc.stdout, proc.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
+        if isinstance(exc, _StopSignal):
+            stop_guard.restore()  # the signal is sent again below: it must reach the previous handler
+            _end_as_signal(exc)
+        raise
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     if proc.returncode != 0:
         raise RuntimeError(
